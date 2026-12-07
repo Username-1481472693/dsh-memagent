@@ -1,0 +1,4 @@
+- insert:
+    - id: dafeiyu
+      name: 'dsh-memagent'
+      config: {}

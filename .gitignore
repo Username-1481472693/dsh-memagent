@@ -1,0 +1,24 @@
+# 记忆数据（永不入库、永不发布）
+memagent/mem.db
+memagent/mem.db-*
+memagent/backups/
+memagent/*.log
+memory/
+backups/
+state.json
+*.snapshot.json
+
+# 本地测试库
+test/_test_*.db
+test/_test_*.db-*
+
+# Python 缓存
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 编辑器/系统杂项
+.DS_Store
+Thumbs.db
+*.tmp
+node_modules/

@@ -1,0 +1,56 @@
+{
+  "name": "dsh-memagent",
+  "version": "0.1.0",
+  "description": "Growing long-term memory for DeepSeek Harness: every turn recalls memories, mood, goals and reflections into context, writes each reply back, consolidates at night, and can speak up on its own. · 给 DSH 助手一套会成长的长期记忆：每轮召回并注入、每轮回写、每日整理、可主动开口。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "memory",
+    "long-term-memory",
+    "agent-memory",
+    "sqlite",
+    "memory"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "private": false,
+  "engines": {
+    "dsh": ">=0.2.0",
+    "node": ">=20"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "runner.js",
+    "bridge.js",
+    "archive.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "memagent/*.py",
+    "memagent/README_DEPLOY.md"
+  ],
+  "scripts": {
+    "test": "node test/runner.test.mjs && node test/plugin.smoke.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OWNER/dsh-memagent.git"
+  },
+  "homepage": "https://github.com/OWNER/dsh-memagent#readme",
+  "bugs": {
+    "url": "https://github.com/OWNER/dsh-memagent/issues"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
