@@ -42,11 +42,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/OWNER/dsh-memagent.git"
+    "url": "git+https://github.com/Username-1481472693/dsh-memagent.git"
   },
-  "homepage": "https://github.com/OWNER/dsh-memagent#readme",
+  "homepage": "https://github.com/Username-1481472693/dsh-memagent#readme",
   "bugs": {
-    "url": "https://github.com/OWNER/dsh-memagent/issues"
+    "url": "https://github.com/Username-1481472693/dsh-memagent/issues"
   },
   "dsh": {
     "bundle": {
