@@ -22,3 +22,6 @@ __pycache__/
 Thumbs.db
 *.tmp
 node_modules/
+
+# npm pack 产物
+*.tgz
