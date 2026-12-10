@@ -1,6 +1,6 @@
 {
   "name": "dsh-memagent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Growing long-term memory for DeepSeek Harness: every turn recalls memories, mood, goals and reflections into context, writes each reply back, consolidates at night, and can speak up on its own. · 给 DSH 助手一套会成长的长期记忆：每轮召回并注入、每轮回写、每日整理、可主动开口。",
   "keywords": [
     "dsh",
@@ -9,10 +9,8 @@
     "memory",
     "long-term-memory",
     "agent-memory",
-    "sqlite",
-    "memory"
-  ],
-  "license": "MIT",
+    "sqlite"
+  ],  "license": "MIT",
   "type": "module",
   "private": false,
   "engines": {
@@ -33,12 +31,23 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
+    "使用说明.md",
+    "开发者文档.md",
     "LICENSE",
-    "memagent/*.py",
-    "memagent/README_DEPLOY.md"
+    "memagent/__init__.py",
+    "memagent/__main__.py",
+    "memagent/affect.py",
+    "memagent/consolidate.py",
+    "memagent/db.py",
+    "memagent/hooks.py",
+    "memagent/llm.py",
+    "memagent/memory.py",
+    "memagent/seed.py",
+    "memagent/system.py"
   ],
   "scripts": {
-    "test": "node test/runner.test.mjs && node test/plugin.smoke.mjs"
+    "test": "node -e \"const{existsSync}=require('node:fs');if(!existsSync('test')){console.log('test/ 不随发布包分发，跳过；请在源码仓库运行 npm test');process.exit(0)}const{execFileSync}=require('node:child_process');for(const f of ['test/runner.test.mjs','test/plugin.smoke.mjs','test/sleep-words.test.mjs','test/config.test.mjs'])execFileSync(process.execPath,[f],{stdio:'inherit'})\"",
+    "prepublishOnly": "npm test"
   },
   "repository": {
     "type": "git",

@@ -1,0 +1,8 @@
+# 统一按 LF 存储：这些文件原本就是 LF（Windows 下的 autocrlf 会把它们
+# 全部转成 CRLF，导致 GitHub 上每个文件都显示为「整个文件被改动」）。
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.zip binary
+*.tgz binary

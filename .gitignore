@@ -12,6 +12,12 @@ state.json
 test/_test_*.db
 test/_test_*.db-*
 
+# 临时探针与报告（只在本机用，不发布、不入库）
+test/_probe_*.mjs
+*.report.txt
+*报告*.md
+*日志*.txt
+
 # Python 缓存
 __pycache__/
 *.pyc

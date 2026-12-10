@@ -1,18 +1,26 @@
 /**
- * 记忆目录归档：把记忆数据目录整包压成带时间戳的 zip，放到指定的 b 目录。
+ * 记忆数据归档：把「记忆本身」压成带时间戳的 zip，放到指定的备份目录。
  *
- * 设计约束：
- * - 只在 daily 成功之后（或用户手动 backup）调用，避开 SQLite 正在写的中途；
- * - 源目录与目标目录不能互相包含，避免把自己压进自己；
- * - 按文件名（时间戳）保留最近 N 份，旧的自动清理；
- * - 优先用 Windows 自带的 bsdtar（tar.exe -a 会按 .zip 后缀选择 zip 格式），
- *   失败再退回 PowerShell Compress-Archive。
+ * 设计约束与取舍：
+ * - 只归档记忆数据，不归档程序源码：mem.db（含 WAL 附属文件）与
+ *   引擎自己导出的 backups/snapshot-*.json。源码从插件包就能取回，
+ *   每次备份重复塞进去只会让档案臃肿、且淹没有用数据。
+ * - 采用白名单收集而非排除规则：备份目录通常就位于数据目录内
+ *   （发布形态：数据根/backups），排除规则很容易把新归档自身、
+ *   或本该保留的每日快照一起漏掉；白名单则始终精确。
+ * - 先复制到临时目录再压缩，因此归档目录位于数据目录内部也安全，
+ *   不会出现「zip 压 zip 自我膨胀」。
+ * - WAL 模式下 mem.db-wal 可能仍持有未落盘的最新事务，必须一并归档，
+ *   否则备份出来的是旧数据。
+ * - 只在 daily 成功后（或用户手动 backup）调用，避开写入中途。
+ * - 按文件名（时间戳）保留最近 N 份，旧的自动清理。
  *
  * @module @local/dsh-dafeiyu/archive
  */
 
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 /** 本地时间戳：2026-12-06_21-50-03（文件名安全，可直接排序）。 */
@@ -44,6 +52,93 @@ function run(command, args, timeoutMs = 120000) {
   })
 }
 
+/** 运行一个子进程并收集 stdout。 */
+function capture(command, args, timeoutMs = 120000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { windowsHide: true })
+    let out = ''
+    let err = ''
+    const timer = setTimeout(() => {
+      try { child.kill() } catch { /* already gone */ }
+      reject(new Error(`${command} timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    child.stdout.on('data', (data) => { out += data })
+    child.stderr.on('data', (data) => { err += data })
+    child.on('error', (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      if (code === 0) resolve(out)
+      else reject(new Error(`${command} exited ${code}: ${err.trim()}`))
+    })
+  })
+}
+
+const SNAPSHOT_RE = /^snapshot-\d{4}-\d{2}-\d{2}\.json$/u
+const DB_SIDECARS = ['', '-wal', '-shm']
+
+function isFile(abs) {
+  try {
+    return fs.statSync(abs).isFile()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 收集要归档的文件（相对 source 的路径）。
+ * @param source 数据目录
+ * @param dbFile 明确指定的库文件（可空；为空则在目录里找 mem.db）
+ */
+function collect(source, dbFile) {
+  const rels = new Set()
+  const databases = []
+  if (dbFile) {
+    databases.push(dbFile)
+  } else {
+    for (const name of fs.readdirSync(source)) {
+      if (name === 'mem.db') databases.push(path.join(source, name))
+    }
+  }
+  for (const database of databases) {
+    for (const suffix of DB_SIDECARS) {
+      const abs = `${database}${suffix}`
+      if (!isFile(abs)) continue
+      // 库不在数据目录内时退化成按文件名归档，避免 .. 逃出根
+      const rel = path.relative(source, abs).split(path.sep).join('/')
+      rels.add(rel.startsWith('..') ? path.basename(abs) : rel)
+    }
+  }
+  const backupDir = path.join(source, 'backups')
+  try {
+    if (fs.statSync(backupDir).isDirectory()) {
+      for (const name of fs.readdirSync(backupDir)) {
+        if (SNAPSHOT_RE.test(name) && isFile(path.join(backupDir, name))) {
+          rels.add(`backups/${name}`)
+        }
+      }
+    }
+  } catch {
+    /* 没有每日快照目录也算正常 */
+  }
+  return [...rels].sort()
+}
+
+/** 把白名单文件复制到临时目录，返回 { root, files }。 */
+function stage(source, rels) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dafeiyu-archive-'))
+  const inner = path.join(root, path.basename(source))
+  fs.mkdirSync(inner, { recursive: true })
+  for (const rel of rels) {
+    const dest = path.join(inner, rel)
+    fs.mkdirSync(path.dirname(dest), { recursive: true })
+    fs.copyFileSync(path.join(source, rel), dest)
+  }
+  return { root, inner }
+}
+
 /** 只保留最近 keep 份归档。 */
 function prune(directory, keep) {
   if (!Number.isInteger(keep) || keep <= 0) return []
@@ -64,45 +159,65 @@ function prune(directory, keep) {
 }
 
 /**
- * 归档一个目录。
- * @param source 记忆目录（绝对路径或相对 cwd）
- * @param outDir 归档目录（b）
+ * 归档一个记忆数据目录。
+ * @param source 数据目录（绝对路径或相对 cwd）
+ * @param outDir 备份目录；允许位于数据目录内部，白名单收集天然避开自身
  * @param options.keep 保留份数，默认 40
+ * @param options.dbFile 明确的库文件路径（config.dbPath），缺省时在 source 里找 mem.db
  * @param options.logger 宿主 logger
- * @returns {{ file: string, removed: string[] }}
+ * @returns {{ file: string, removed: string[], entryCount: number }}
  */
-export async function archiveFolder(source, outDir, { keep = 40, logger } = {}) {
+export async function archiveFolder(source, outDir, { keep = 40, logger, dbFile } = {}) {
   const resolvedSource = path.resolve(source)
   if (!fs.existsSync(resolvedSource)) throw new Error(`archive source does not exist: ${resolvedSource}`)
   if (!fs.statSync(resolvedSource).isDirectory()) throw new Error(`archive source is not a directory: ${resolvedSource}`)
   const resolvedOut = path.resolve(outDir)
-  if (resolvedOut === resolvedSource || resolvedOut.startsWith(resolvedSource + path.sep)) {
-    throw new Error('archive directory must not be inside the memory directory')
+  if (resolvedOut === resolvedSource) {
+    throw new Error('archive directory must not be the memory directory itself')
   }
+
+  const rels = collect(resolvedSource, dbFile ? path.resolve(dbFile) : '')
+  if (rels.length === 0) {
+    throw new Error(`no memory data found in ${resolvedSource}（需要 mem.db 或 backups/snapshot-*.json）`)
+  }
+
   fs.mkdirSync(resolvedOut, { recursive: true })
   const file = path.join(resolvedOut, `memory-${timestamp()}.zip`)
-  const parent = path.dirname(resolvedSource)
-  const base = path.basename(resolvedSource)
+  const staged = stage(resolvedSource, rels)
   try {
-    await run('tar', [
-      '-a', '-c', '-f', file,
-      '--exclude', '__pycache__',
-      '--exclude', '*.pyc',
-      '--exclude', '*.log',
-      '-C', parent, base,
-    ])
-  } catch (tarError) {
-    if (typeof logger?.warn === 'function') logger.warn(`[dafeiyu/archive] tar 失败，改用 Compress-Archive: ${String(tarError)}`)
-    const escapedSource = resolvedSource.replace(/'/gu, "''")
-    const escapedFile = file.replace(/'/gu, "''")
-    await run('powershell', [
-      '-NoProfile', '-NonInteractive', '-Command',
-      `Compress-Archive -LiteralPath '${escapedSource}' -DestinationPath '${escapedFile}' -Force`,
-    ])
+    try {
+      await run('tar', ['-a', '-c', '-f', file, '-C', staged.root, path.basename(staged.inner)])
+    } catch (tarError) {
+      if (typeof logger?.warn === 'function') {
+        logger.warn(`[dafeiyu/archive] tar 失败，改用 Compress-Archive: ${String(tarError)}`)
+      }
+      const escapedInner = staged.inner.replace(/'/gu, "''")
+      const escapedFile = file.replace(/'/gu, "''")
+      await run('powershell', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        `Compress-Archive -Path '${escapedInner}' -DestinationPath '${escapedFile}' -Force`,
+      ])
+    }
+  } finally {
+    try { fs.rmSync(staged.root, { recursive: true, force: true }) } catch { /* 临时目录清理失败可忽略 */ }
   }
+
+  let entryCount = 0
+  try {
+    const listing = await capture('tar', ['-tf', file])
+    entryCount = listing.split(/\r?\n/u).filter((line) => line.trim() !== '').length
+  } catch {
+    entryCount = -1 // 无法核对时按「已生成文件」处理
+  }
+  if (entryCount === 0) {
+    try { fs.unlinkSync(file) } catch { /* ignore */ }
+    throw new Error(`archive contains no entries: ${file}`)
+  }
+
   const removed = prune(resolvedOut, keep)
   if (typeof logger?.info === 'function') {
-    logger.info(`[dafeiyu/archive] ${file}${removed.length === 0 ? '' : `（清理 ${removed.length} 份旧归档）`}`)
+    logger.info(`[dafeiyu/archive] ${path.basename(file)}（${rels.length} 个记忆文件）`
+      + `${removed.length === 0 ? '' : `，清理 ${removed.length} 份旧归档`}`)
   }
-  return { file, removed }
+  return { file, removed, entryCount }
 }

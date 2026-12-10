@@ -43,7 +43,6 @@ const DEFAULTS = {
   turnEnabled: true,
   writeEnabled: true,
   proactiveEnabled: true,
-  pollIntervalMs: 30 * 60 * 1000,
   pulseEveryMs: 30 * 60 * 1000,
   timeoutMs: 30000,
   toolEnabled: true,
@@ -60,7 +59,8 @@ const DEFAULTS = {
   archiveKeep: 40,
 }
 
-function normalizeConfig(raw) {
+/** 配置归一化。导出仅为可测试性：单测需要直接验证默认值与向后兼容兜底。 */
+export function normalizeConfig(raw) {
   const c = { ...DEFAULTS, ...(raw && typeof raw === 'object' ? raw : {}) }
   if (typeof c.pythonPath !== 'string') c.pythonPath = DEFAULTS.pythonPath
   for (const key of ['cwd', 'dbPath', 'llmBackend', 'llmBaseUrl', 'llmApiKey',
@@ -72,8 +72,17 @@ function normalizeConfig(raw) {
     if (typeof c[key] !== 'boolean') c[key] = DEFAULTS[key]
   }
   const num = (v, fallback, min) => (Number.isFinite(Number(v)) && Number(v) >= min ? Number(v) : fallback)
-  c.pollIntervalMs = num(c.pollIntervalMs, DEFAULTS.pollIntervalMs, 60000)
-  c.pulseEveryMs = num(c.pulseEveryMs, DEFAULTS.pulseEveryMs, 60000)
+  // pollIntervalMs 是 0.1.0 早期的字段名，已并入 pulseEveryMs。
+  // 优先级：pulseEveryMs → pollIntervalMs → 默认值。旧字段只在「新字段缺失或非法」时兜底，
+  // 这样老配置不会静默失效，新字段写错时也不会连带把用户原来的设置丢掉。
+  // 必须读 raw 而不是 c：c 展开时已被 DEFAULTS.pulseEveryMs 填满，旧字段将永远轮不到。
+  const rawPulse = (raw && typeof raw === 'object') ? raw.pulseEveryMs : undefined
+  const legacyPulse = (raw && typeof raw === 'object') ? raw.pollIntervalMs : undefined
+  c.pulseEveryMs = num(
+    num(rawPulse, legacyPulse, 60000),
+    DEFAULTS.pulseEveryMs,
+    60000,
+  )
   c.timeoutMs = num(c.timeoutMs, DEFAULTS.timeoutMs, 5000)
   c.bridgeMaxTokens = num(c.bridgeMaxTokens, DEFAULTS.bridgeMaxTokens, 256)
   c.archiveKeep = num(c.archiveKeep, DEFAULTS.archiveKeep, 1)
@@ -81,14 +90,81 @@ function normalizeConfig(raw) {
 }
 
 /** 睡觉触发词表：用户说出其中任一词，本轮结束后跑一次 daily。 */
-function sleepWords(config) {
-  return config.sleepKeywords.split(/[,，\s]+/u).map((word) => word.trim()).filter(Boolean)
+function splitWords(text) {
+  return String(text ?? '').split(/[,，、;；\s]+/u)
+    .map((word) => word.trim())
+    .filter((word) => word !== '' && !word.startsWith('#'))
 }
 
-function isSleepText(config, text) {
+/** 去掉注释：整行注释（# 或 // 开头）丢弃，行尾 `# 备注` 也一并截掉。 */
+function stripComments(text) {
+  return String(text ?? '')
+    .replace(/^\uFEFF/u, '')
+    .split(/\r?\n/u)
+    .map((line) => line.replace(/\s#.*$/u, '').replace(/\s\/\/.*$/u, ''))
+    .filter((line) => {
+      const trimmed = line.trim()
+      return trimmed !== '' && !trimmed.startsWith('#') && !trimmed.startsWith('//')
+    })
+    .join('\n')
+}
+
+/**
+ * 触发词的可外部覆盖文件（数据目录下的 sleep-keywords.txt）：
+ * 一行一个词，或用逗号/空格分隔；# 开头为注释。
+ * 存在且含有效词时优先于 config.sleepKeywords——改词表不必动 profile 的
+ * cordis.patch.yml，也不必重启（每次判断都重新读盘）。
+ */
+const SLEEP_FILE = 'sleep-keywords.txt'
+
+function sleepFileOf(dataRoot) {
+  return dataRoot ? path.join(dataRoot, SLEEP_FILE) : ''
+}
+
+function readSleepFile(dataRoot) {
+  const file = sleepFileOf(dataRoot)
+  if (!file) return ''
+  try {
+    if (!fs.existsSync(file)) return ''
+    return stripComments(fs.readFileSync(file, 'utf8'))
+  } catch {
+    return ''
+  }
+}
+
+/** 首次运行把默认词表落成可直接编辑的文件（已存在则不动，避免覆盖用户改动）。 */
+function ensureSleepFile(dataRoot, config, logger) {
+  const file = sleepFileOf(dataRoot)
+  if (!file) return
+  try {
+    if (fs.existsSync(file)) return
+    fs.mkdirSync(dataRoot, { recursive: true })
+    const body = [
+      '# 大肥鱼 · 睡觉触发词',
+      '# 说出下面任意一个词，这一轮结束后她会做一次当日整理，并把记忆归档成 zip。',
+      '# 一行一个词，也可以写成「睡觉,晚安」这种逗号分隔。# 开头是注释，随便加。',
+      '# 此文件优先于插件配置里的 sleepKeywords；删掉本文件即恢复插件默认值。',
+      '',
+      ...splitWords(config.sleepKeywords),
+      '',
+    ].join('\n')
+    fs.writeFileSync(file, body, 'utf8')
+    if (typeof logger === 'function') logger(`[dafeiyu] 已生成触发词文件：${file}`)
+  } catch {
+    /* 生成失败不影响默认词表生效 */
+  }
+}
+
+function sleepWords(config, dataRoot) {
+  const fromFile = splitWords(readSleepFile(dataRoot))
+  if (fromFile.length > 0) return fromFile
+  return splitWords(config.sleepKeywords)
+}
+
+function isSleepText(config, text, dataRoot) {
   const normalized = String(text ?? '').trim()
   if (normalized === '') return false
-  return sleepWords(config).some((word) => normalized === word
+  return sleepWords(config, dataRoot).some((word) => normalized === word
     || normalized.startsWith(`${word}`) && normalized.length <= word.length + 6)
 }
 
@@ -160,7 +236,7 @@ const TOOL_PARAMETERS = {
       enum: ['recall', 'goals', 'goal_tree', 'reflections', 'growth', 'facts',
         'fact_set', 'fact_unset', 'fact_rollback', 'intents', 'care_list',
         'care_add', 'care_resolve', 'beliefs', 'belief_approve', 'belief_reject',
-        'params_show', 'pulse', 'daily', 'backup', 'pulse_every'],
+        'params_show', 'pulse', 'daily', 'backup', 'pulse_every', 'sleep_words'],
       description: 'Operation to run against the memory system.',
     },
     query: { type: 'string', description: 'Recall query text (op=recall).' },
@@ -177,6 +253,16 @@ const TOOL_PARAMETERS = {
     },
     limit: { type: 'integer', description: 'Result count limit for reflections (default 10).' },
     minutes: { type: 'integer', description: 'pulse_every: 主动开口的间隔分钟数（5~1440）。' },
+    words: {
+      type: 'string',
+      description: 'sleep_words: 新的睡觉触发词，逗号/空格分隔；留空表示恢复默认词表。'
+        + '写入后会保存到记忆数据目录的 sleep-keywords.txt，持久生效。',
+    },
+    mode: {
+      type: 'string',
+      enum: ['replace', 'add', 'remove'],
+      description: 'sleep_words: replace 覆盖整份词表（默认）；add 追加；remove 删掉指定词。',
+    },
   },
   required: ['op'],
 }
@@ -238,6 +324,8 @@ export async function apply(ctx, rawConfig) {
       log(ctx, 'warn', `记忆数据目录创建失败，退回包内默认库: ${String(error)}`)
     }
   }
+  // 首次运行就把触发词落成文本文件，用户直接编辑即可，不必碰配置或代码
+  ensureSleepFile(dataRoot, config, (message) => log(ctx, 'info', message))
   const timeoutMs = config.timeoutMs
   rt.python = await pickPython(config)
   if (!rt.python) {
@@ -278,14 +366,23 @@ export async function apply(ctx, rawConfig) {
   }
   const envFor = (agent) => ({ ...baseEnv, ...routeEnv(agent) })
 
-  // ---- 记忆归档：daily 成功后，把记忆目录压成带时间戳的 zip 放进 b 目录 ----
-  const archiveSource = config.archiveSource || path.join(rt.cwd || moduleDir, 'memagent')
+  // ---- 记忆归档：daily 成功后，把「记忆数据」压成带时间戳的 zip 放进备份目录 ----
+  // 归档源必须是数据目录，不是代码目录：
+  //  - 开发形态：mem.db 与 memagent/*.py 同级，归档其所在目录；
+  //  - 发布形态：mem.db 在 dataRoot（~/.dsh/dafeiyu），memagent/ 里只有源码，
+  //    此时若还归档 memagent/ 会得到一个「只有 .py、没有记忆」的空备份。
+  // archive.js 内部按白名单只收 mem.db(+wal/shm) 与 backups/snapshot-*.json。
+  const archiveSource = config.archiveSource
+    || (bundled ? dataRoot : path.join(rt.cwd || moduleDir, 'memagent'))
   const archiveDir = config.archiveDir || path.join(dataRoot, 'backups')
+  // 明确的库文件：优先 config.dbPath；开发形态下 mem.db 就在归档源里，交给目录探测
+  const archiveDb = config.dbPath ? path.resolve(config.dbPath) : ''
   const archiveNow = async (reason) => {
     try {
       const result = await archiveFolder(archiveSource, archiveDir, {
         keep: config.archiveKeep,
         logger: ctx.logger,
+        dbFile: archiveDb,
       })
       log(ctx, 'info', `记忆已归档（${reason}）：${result.file}`)
       return { ok: true, text: result.file, removed: result.removed }
@@ -327,7 +424,7 @@ export async function apply(ctx, rawConfig) {
       }
       const userText = extractUserText(payload.messages)
       if (!userText) return decision
-      if (isSleepText(config, userText)) sleepPending.set(agent.session.id, true)
+      if (isSleepText(config, userText, dataRoot)) sleepPending.set(agent.session.id, true)
       const result = await runCli(config, ['turn', '--query', userText], {
         timeoutMs, cwd: rt.cwd, env: envFor(agent), python: rt.python,
       })
@@ -421,7 +518,7 @@ export async function apply(ctx, rawConfig) {
   }
 
   /** pulse 间隔（分钟级可调；fish 的 pulse_every 会改它，重启后回到配置值）。 */
-  let pulseEveryMs = Math.max(60000, config.pulseEveryMs ?? config.pollIntervalMs)
+  let pulseEveryMs = Math.max(60000, config.pulseEveryMs)
   let pulseTimer
   const pulseTick = async () => {
     try {
@@ -491,6 +588,52 @@ export async function apply(ctx, rawConfig) {
             ok: archived.ok,
             command: 'dafeiyu backup',
             text: archived.ok ? `已归档：${archived.text}` : `归档失败：${archived.text}`,
+          }
+        }
+        if (args.op === 'sleep_words') {
+          const file = path.join(dataRoot, SLEEP_FILE)
+          const wanted = splitWords(args.words)
+          const mode = String(args.mode || 'replace').toLowerCase()
+          const header = [
+            '# 大肥鱼 · 睡觉触发词',
+            '# 说出下面任意一个词，这一轮结束后她会做一次当日整理，并把记忆归档成 zip。',
+            '# 一行一个词，也可以写成「睡觉,晚安」这种逗号分隔。# 开头是注释，随便加。',
+            '# 此文件优先于插件配置里的 sleepKeywords；删掉本文件即恢复插件默认值。',
+            '',
+          ].join('\n')
+          try {
+            // 无词且 replace：恢复默认（删文件）
+            if (wanted.length === 0 && mode === 'replace') {
+              if (fs.existsSync(file)) fs.unlinkSync(file)
+              return {
+                ok: true,
+                command: 'dafeiyu sleep_words',
+                text: `已恢复默认触发词：${splitWords(config.sleepKeywords).join('、')}`,
+              }
+            }
+            const current = splitWords(readSleepFile(dataRoot))
+            const base = current.length > 0 ? current : splitWords(config.sleepKeywords)
+            let next
+            if (mode === 'add') next = [...new Set([...base, ...wanted])]
+            else if (mode === 'remove') next = base.filter((word) => !wanted.includes(word))
+            else next = wanted
+            if (next.length === 0) {
+              return {
+                ok: false,
+                command: 'dafeiyu sleep_words',
+                text: '触发词不能为空：请至少保留一个词，或用 op=sleep_words 且 words 留空来恢复默认。',
+              }
+            }
+            fs.mkdirSync(dataRoot, { recursive: true })
+            fs.writeFileSync(file, `${header}${next.join('\n')}\n`, 'utf8')
+            return {
+              ok: true,
+              command: 'dafeiyu sleep_words',
+              text: `睡觉触发词现在是：${next.join('、')}\n`
+                + `（已写入 ${file}，立即生效，无需重启；改成别的词随时再调一次即可）`,
+            }
+          } catch (error) {
+            return { ok: false, command: 'dafeiyu sleep_words', text: `写入失败：${String(error)}` }
           }
         }
         if (args.op === 'pulse_every') {
