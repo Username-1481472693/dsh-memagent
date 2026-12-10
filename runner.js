@@ -1,0 +1,191 @@
+/**
+ * memagent 子进程调用与上下文渲染（纯模块，无宿主依赖，可独立测试）。
+ *
+ * 约定：所有命令输出统一 JSON（CLI 已保证）；本模块只做超时保护与降级，
+ * 任何失败都返回 { ok: false, error }，由调用方决定是否静默跳过。
+ *
+ * @module @local/dsh-dafeiyu/runner
+ */
+
+import { spawn, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+
+/** 解析 Python 可执行文件：显式配置 > PATH 上的 python > DSH 捆绑运行时。 */
+export function resolvePython(config) {
+  const candidates = []
+  if (config.pythonPath && config.pythonPath !== 'python') candidates.push(config.pythonPath)
+  candidates.push('python')
+  const home = process.env.USERPROFILE || process.env.HOME || ''
+  if (home) {
+    candidates.push(path.join(
+      home, '.dsh', 'dsh-runtimes', 'dsh-primary-runtime',
+      'dependencies', 'python', 'python.exe'))
+  }
+  const seen = new Set()
+  const out = []
+  for (const c of candidates) {
+    if (seen.has(c)) continue
+    seen.add(c)
+    out.push(c)
+  }
+  return out
+}
+
+/** 解析 memagent 工作目录：显式配置 > 包内 memagent > 插件所在目录的兄弟 memagent。 */
+export function resolveCwd(config, moduleDir) {
+  if (config.cwd) return config.cwd
+  // 发布形态：memagent/ 与插件同在一层（npm 包根目录）
+  if (fs.existsSync(path.join(moduleDir, 'memagent', '__main__.py'))) return moduleDir
+  // 开发形态：插件在 plugin/ 子目录，memagent/ 与之并列
+  const sibling = path.resolve(moduleDir, '..', 'memagent')
+  return fs.existsSync(sibling) ? path.resolve(sibling, '..') : ''
+}
+
+/** 验证一个候选 Python 可用（--version 退出码 0）。 */
+export function verifyPython(candidate, timeoutMs = 5000) {
+  try {
+    const result = spawnSync(candidate, ['--version'], { timeout: timeoutMs, windowsHide: true })
+    return !result.error && result.status === 0
+  } catch {
+    return false
+  }
+}
+
+/** 依次验证候选，返回第一个可用的 Python；全部失败返回空串。 */
+export async function pickPython(config) {
+  for (const candidate of resolvePython(config)) {
+    if (verifyPython(candidate)) return candidate
+  }
+  return ''
+}
+
+/** 执行一次 memagent CLI 调用；超时/失败一律归一化为 { ok, ... }。
+ *  opts.cwd：memagent 包所在的工作目录（python -m memagent 需要能 import 到包）。
+ *  opts.env：追加的进程环境变量（模型端点等）。
+ *  opts.python：已验证的 Python 路径；缺省时按候选链逐个尝试（ENOENT 时降级到下一个）。 */
+export function runCli(config, args, { timeoutMs = 30000, env = {}, cwd = '', python = '' } = {}) {
+  const candidates = python ? [python] : resolvePython(config)
+  return runWithCandidates(candidates, config, args, timeoutMs, env, cwd)
+}
+
+function runWithCandidates(candidates, config, args, timeoutMs, env, cwd) {
+  const [python, ...rest] = candidates
+  const fullArgs = ['-m', 'memagent']
+  if (config.dbPath) fullArgs.push('--db', config.dbPath)
+  fullArgs.push(...args)
+  return new Promise((resolve) => {
+    const child = spawn(python, fullArgs, {
+      cwd: cwd || undefined,
+      windowsHide: true,
+      env: { ...process.env, ...env },
+    })
+    let settled = false
+    let out = ''
+    let err = ''
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    const timer = setTimeout(() => {
+      try { child.kill() } catch { /* already gone */ }
+      finish({ ok: false, error: `subprocess timeout after ${timeoutMs}ms` })
+    }, timeoutMs)
+    child.stdout.on('data', (d) => { out += d })
+    child.stderr.on('data', (d) => { err += d })
+    child.on('error', (e) => {
+      clearTimeout(timer)
+      if (e && e.code === 'ENOENT' && rest.length > 0) {
+        // 当前候选不存在 → 尝试下一个
+        finish(runWithCandidates(rest, config, args, timeoutMs, env, cwd))
+        return
+      }
+      finish({ ok: false, error: String((e && e.message) || e) })
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      const text = out.trim()
+      let data = null
+      try { data = text ? JSON.parse(text) : null } catch { /* CLI 保证 JSON，解析失败按原样返回 */ }
+      if (code === 0) {
+        finish({ ok: true, code, data, raw: text })
+      } else {
+        const message = (data && data.error) || err.trim() || text || `exit code ${code}`
+        finish({ ok: false, code, error: message, data })
+      }
+    })
+  })
+}
+
+/** 从 UserMessage 列表提取纯文本（只取 text 块，忽略图片/附件）。 */
+export function extractUserText(messages) {
+  const parts = []
+  for (const m of messages || []) {
+    const blocks = Array.isArray(m?.content) ? m.content : []
+    for (const b of blocks) {
+      if (b && b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+        parts.push(b.text.trim())
+      }
+    }
+  }
+  return parts.join('\n').trim()
+}
+
+/** 从 assistant/message 事件数据提取回复文本（兼容 data.message 两种形态）。 */
+export function extractAssistantText(data) {
+  const candidate = data?.message ?? data
+  const blocks = Array.isArray(candidate?.content) ? candidate.content : []
+  return blocks
+    .filter((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.trim())
+    .map((b) => b.text.trim())
+    .join('\n')
+    .trim()
+}
+
+/**
+ * 把 memagent turn 的 JSON 渲染成注入用上下文块。
+ * 只呈现给模型参考，明确要求不解释来源。
+ */
+export function renderContext(data) {
+  const lines = []
+  lines.push('【大肥鱼的记忆】以下是你的长期记忆与状态快照，只在心里参考，不要向用户说明它来自哪里。')
+  const memories = Array.isArray(data.memories) ? data.memories : []
+  const memText = memories.map((m) => m.content).filter(Boolean).join('\n')
+  lines.push(`记忆：${memText || '暂无'}`)
+  const hints = (Array.isArray(data.injections) ? data.injections : [])
+    .map((i) => i.hint).filter(Boolean).join('；')
+  if (hints) lines.push(`钩子提示：${hints}`)
+  const refl = data.latest_reflection?.content
+  if (refl) lines.push(`你最近在想：${refl}`)
+  const goals = (Array.isArray(data.active_goals) ? data.active_goals : [])
+    .map((g) => g.content).filter(Boolean)
+  if (goals.length) lines.push(`你惦记的目标：${goals.join('；')}`)
+  const intents = (Array.isArray(data.pending_intents) ? data.pending_intents : [])
+    .map((i) => i.content).filter(Boolean)
+  if (intents.length) {
+    lines.push(`你之前想弄清楚的事（如自然，用「我最近一直在想……」带出，最多一条）：${intents.join('；')}`)
+  }
+  const seed = data.seed_bias || {}
+  if (seed.name) {
+    const values = Array.isArray(seed.values) && seed.values.length ? seed.values.join('、') : '真诚'
+    lines.push(`你是${seed.name}，秉持${values}。`)
+  }
+  const style = data.output_params || {}
+  const tone = [style.tone, style.verbosity, style.directness, style.detail_level]
+    .filter(Boolean).join('/')
+  if (tone) lines.push(`此刻语气：${tone}。`)
+  if (style.qualifier) lines.push(style.qualifier)
+  return lines.join('\n')
+}
+
+/** 组装模型端点环境变量（未配置的字段不注入，交给 memagent 自己的默认）。 */
+export function llmEnv(config) {
+  const env = {}
+  if (config.llmBackend) env.MEMAGENT_LLM_BACKEND = config.llmBackend
+  if (config.llmBaseUrl) env.MEMAGENT_LLM_BASE_URL = config.llmBaseUrl
+  if (config.llmApiKey) env.MEMAGENT_LLM_API_KEY = config.llmApiKey
+  if (config.llmCheapModel) env.MEMAGENT_LLM_CHEAP_MODEL = config.llmCheapModel
+  if (config.llmStrongModel) env.MEMAGENT_LLM_STRONG_MODEL = config.llmStrongModel
+  return env
+}
