@@ -1,34 +1,58 @@
 {
   "format": 1,
-  "title": { "en": "dafeiyu plugins", "zh": "大肥鱼插件" },
+  "title": {
+    "en": "dafeiyu plugins",
+    "zh": "大肥鱼插件"
+  },
   "description": {
     "en": "Growing long-term memory for DeepSeek Harness.",
     "zh": "DeepSeek Harness 的成长型长期记忆。"
   },
   "metadata": {
-    "categories": { "memory": { "title": { "en": "Memory", "zh": "记忆" } } }
+    "categories": {
+      "memory": {
+        "title": {
+          "en": "Memory",
+          "zh": "记忆"
+        }
+      }
+    }
   },
   "plugins": [
     {
       "name": "dsh-memagent",
-      "title": { "en": "dafeiyu memory", "zh": "大肥鱼记忆" },
+      "title": {
+        "en": "dafeiyu memory",
+        "zh": "大肥鱼记忆"
+      },
       "description": {
         "en": "Every turn recalls memories, mood, goals and reflections into context, writes each reply back, consolidates at night, and can speak up on its own. Python + SQLite only.",
         "zh": "每轮召回记忆、情绪、目标与内省并注入上下文，每轮回写，夜间整理成记忆树，必要时主动开口。仅需 Python + SQLite。"
       },
       "icon": "./icon.svg",
-      "repository": { "url": "https://github.com/Username-1481472693/dsh-memagent" },
-      "metadata": { "category": "memory", "keywords": ["memory", "long-term-memory", "sqlite"] },
+      "repository": {
+        "url": "https://github.com/Username-1481472693/dsh-memagent"
+      },
+      "metadata": {
+        "category": "memory",
+        "keywords": [
+          "memory",
+          "long-term-memory",
+          "sqlite"
+        ]
+      },
       "versions": [
         {
-          "version": "0.1.0",
-          "publishTimestamp": 1796643482,
+          "version": "0.1.1",
+          "publishTimestamp": 1796908236,
           "source": {
             "type": "git",
             "url": "https://github.com/Username-1481472693/dsh-memagent.git",
-            "commit": "1edfc773648b085aaab19f38a71eacd193d3fd90"
+            "commit": "d7f34261bc4d440b14f9aab5771002a5850cdcfb"
           },
-          "engines": { "dsh": ">=0.2.0" }
+          "engines": {
+            "dsh": ">=0.2.0"
+          }
         }
       ]
     }
