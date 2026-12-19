@@ -18,7 +18,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 DEFAULT_DB: Path = Path(__file__).resolve().parent / "mem.db"
 
@@ -345,10 +345,12 @@ CREATE TABLE IF NOT EXISTS care_threads (
 
 CREATE INDEX IF NOT EXISTS idx_care_status ON care_threads(status);
 
--- 倒排索引：token -> 节点（增量维护 + daily 全量重建兜底），替代 recall 全表扫描
+-- 倒排索引：token -> 节点 + 词频（增量维护 + daily 全量重建兜底），替代 recall 全表扫描
+-- v10 起带 tf 列（BM25 词频）；与本文件 _NODE_INDEX_TABLE_DDL 保持同步
 CREATE TABLE IF NOT EXISTS node_index (
     token    TEXT NOT NULL,
     node_id  INTEGER NOT NULL,
+    tf       INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (token, node_id)
 ) WITHOUT ROWID;
 """
@@ -473,6 +475,43 @@ def _migrate_goals_v9(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA foreign_keys=ON")
 
 
+# 倒排索引 v10 表定义（迁移重建用；与 _SCHEMA 里的 CREATE TABLE 保持同步）
+_NODE_INDEX_TABLE_DDL = """CREATE TABLE node_index (
+    token    TEXT NOT NULL,
+    node_id  INTEGER NOT NULL,
+    tf       INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (token, node_id)
+) WITHOUT ROWID"""
+
+
+def _migrate_node_index_v10(conn: sqlite3.Connection) -> bool:
+    """旧库 node_index 加 tf 列（表重建，数据无损；tf 先按 1 占位）。
+
+    真实词频回填由 memory.rebuild_index 完成（db 层不能 import memory，
+    否则 db <-> memory 循环导入）；迁移时写 meta 键 index_tf_pending=1，
+    rebuild_index 完成后清 0。返回是否发生了迁移。
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(node_index)")}
+    if "tf" in cols:
+        return False
+    conn.execute("BEGIN")
+    try:
+        conn.execute("DROP TABLE IF EXISTS node_index_new")
+        conn.execute(_NODE_INDEX_TABLE_DDL.replace(
+            "CREATE TABLE node_index", "CREATE TABLE node_index_new"))
+        conn.execute("INSERT INTO node_index_new(token, node_id) "
+                     "SELECT token, node_id FROM node_index")
+        conn.execute("DROP TABLE node_index")
+        conn.execute("ALTER TABLE node_index_new RENAME TO node_index")
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('index_tf_pending', '1')")
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def _migrate_nodes_v7(conn: sqlite3.Connection) -> None:
     """旧库 nodes 的 type CHECK 放开到 6 类（表重建，数据无损）。
 
@@ -533,6 +572,7 @@ def _apply_schema(conn: sqlite3.Connection) -> None:
         _migrate_nodes(conn)
         _migrate_turns(conn)
         _migrate_outbox(conn)
+        _migrate_node_index_v10(conn)
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
             (str(SCHEMA_VERSION),),

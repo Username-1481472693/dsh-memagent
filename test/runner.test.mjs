@@ -24,10 +24,14 @@ const config = { pythonPath: '', cwd: root, dbPath }
 async function main() {
   if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath)
   try {
-    // 1) Python 解析与验证
+    // 1) Python 解析与验证（捆绑运行时存在才验捆绑，否则验证 PATH 上的 python 兜底）
     const candidates = resolvePython({ pythonPath: '' })
     assert.ok(candidates.includes(bundled), '捆绑运行时应在候选列表: ' + candidates.join(' | '))
-    assert.ok(verifyPython(bundled), '捆绑运行时应验证通过')
+    if (fs.existsSync(bundled)) {
+      assert.ok(verifyPython(bundled), '捆绑运行时应验证通过')
+    } else {
+      assert.ok(verifyPython('python'), '无捆绑运行时时 PATH 上的 python 应验证通过')
+    }
     const picked = await pickPython(config)
     assert.ok(picked, 'pickPython 应找到可用解释器: ' + picked)
 

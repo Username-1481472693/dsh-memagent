@@ -18,6 +18,8 @@ const bundled = path.join(
   process.env.USERPROFILE || os.homedir(),
   '.dsh', 'dsh-runtimes', 'dsh-primary-runtime',
   'dependencies', 'python', 'python.exe')
+// 捆绑运行时存在则用捆绑，否则交给 pickPython 的 PATH 兜底（环境无关）
+const python = fs.existsSync(bundled) ? bundled : ''
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -35,7 +37,7 @@ async function main() {
       effect(fn) { cleanups.push(fn()) },
     }
     const config = {
-      pythonPath: bundled,
+      pythonPath: python,
       cwd: root,
       dbPath,
       turnEnabled: true,
@@ -53,11 +55,18 @@ async function main() {
     for (const ev of ['agent/pre-step', 'agent/assistant-stream', 'agent/turn-stopping', 'agent/disposed']) {
       assert.ok(typeof handlers.get(ev) === 'function', `应注册 ${ev}`)
     }
-    // 2) fish 工具注册
-    assert.equal(tools.length, 1, '应注册一个工具')
-    assert.equal(tools[0].name, 'fish')
-    assert.deepEqual(tools[0].parameters.required, ['op'])
-    assert.equal(typeof tools[0].execute, 'function')
+    // 2) fish + fish_admin 两个工具注册
+    assert.equal(tools.length, 2, '应注册两个工具')
+    const fish = tools.find((t) => t.name === 'fish')
+    const fishAdmin = tools.find((t) => t.name === 'fish_admin')
+    assert.ok(fish, '应注册 fish 工具')
+    assert.ok(fishAdmin, '应注册 fish_admin 工具')
+    assert.deepEqual(fish.parameters.required, ['op'])
+    assert.equal(typeof fish.execute, 'function')
+    assert.deepEqual(fishAdmin.parameters.required, ['op'])
+    assert.deepEqual(fishAdmin.parameters.properties.op.enum,
+      ['forget', 'unforget', 'export', 'import', 'nodes', 'replay'])
+    assert.equal(typeof fishAdmin.execute, 'function')
 
     // 3) pre-step 注入
     const agent = {
@@ -85,12 +94,12 @@ async function main() {
       outcome: { kind: 'committed', eventType: 'assistant/message', seq: 0 },
     } })
     await sleep(800)
-    const before = await runCli(config, ['recall', '你好'], { python: bundled, cwd: root })
+    const before = await runCli(config, ['recall', '你好'], { python, cwd: root })
     assert.ok(!JSON.stringify(before.data).includes('你好，大肥鱼'), '回合收尾前不应写回')
     handlers.get('agent/turn-stopping')({ agent, turn: 1 })
     handlers.get('agent/turn-stopping')({ agent, turn: 1 })  // 重复触发应无害
     await sleep(2500)
-    const recall = await runCli(config, ['recall', '你好'], { python: bundled, cwd: root })
+    const recall = await runCli(config, ['recall', '你好'], { python, cwd: root })
     assert.ok(recall.ok, 'recall 应成功')
     const hitCount = (JSON.stringify(recall.data).match(/你好，大肥鱼/g) || []).length
     assert.equal(hitCount, 1, 'write 应恰好写回一次')
@@ -107,7 +116,7 @@ async function main() {
     assert.ok(true, 'agent/disposed 无异常')
 
     // 7) 工具 execute 直通
-    const toolResult = await tools[0].execute({ op: 'facts' })
+    const toolResult = await fish.execute({ op: 'facts' })
     assert.equal(toolResult.ok, true, 'fish facts 应成功')
     assert.equal(toolResult.command, 'memagent fact list')
 

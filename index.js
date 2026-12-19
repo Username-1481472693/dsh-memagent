@@ -307,6 +307,67 @@ const TOOL_OPS = {
   daily: () => ['daily'],
 }
 
+/** fish_admin 工具：记忆库管理（定向遗忘 / 快照导入导出 / 节点查看 / 时间线）。 */
+const ADMIN_TOOL_PARAMETERS = {
+  type: 'object',
+  properties: {
+    op: {
+      type: 'string',
+      enum: ['forget', 'unforget', 'export', 'import', 'nodes', 'replay'],
+      description: 'Administrative operation on the memory store.',
+    },
+    id: { type: 'integer', description: 'Node id (op=forget/unforget/replay).' },
+    subtree: {
+      type: 'boolean',
+      description: 'Include descendant nodes (op=forget/unforget/replay).',
+    },
+    path: {
+      type: 'string',
+      description: 'Snapshot file (op=import): an absolute path inside the backups '
+        + 'directory, or a file name inside it.',
+    },
+    mode: {
+      type: 'string',
+      enum: ['merge', 'replace'],
+      description: 'Import mode (op=import, default merge). replace wipes the store '
+        + 'and REQUIRES confirm=true; an automatic pre-import backup is exported first.',
+    },
+    type: {
+      type: 'string',
+      enum: ['root', 'trunk', 'branch', 'leaf', 'self', 'interest'],
+      description: 'Filter node type (op=nodes).',
+    },
+    status: {
+      type: 'string',
+      enum: ['active', 'superseded', 'suppressed', 'archived', 'stale'],
+      description: 'Filter node status (op=nodes).',
+    },
+    protect: { type: 'integer', description: 'Filter protect_level (op=nodes).' },
+    confirm: {
+      type: 'boolean',
+      description: 'Must be true for op=import with mode=replace.',
+    },
+  },
+  required: ['op'],
+}
+
+/** fish_admin 的只读操作（并发安全、卡片类型）。 */
+const ADMIN_READ_OPS = new Set(['export', 'nodes', 'replay'])
+
+/** op → memagent CLI 参数映射；export 的 --out 由 execute 注入受控路径。 */
+const ADMIN_TOOL_OPS = {
+  forget: (a) => ['forget', String(a.id), ...(a.subtree ? ['--subtree'] : [])],
+  unforget: (a) => ['unforget', String(a.id), ...(a.subtree ? ['--subtree'] : [])],
+  export: (_a, outPath) => ['export', '--out', outPath],
+  import: (a, resolvedPath) => ['import', resolvedPath,
+    ...(a.mode ? ['--mode', String(a.mode)] : [])],
+  nodes: (a) => ['nodes',
+    ...(a.type ? ['--type', a.type] : []),
+    ...(a.status ? ['--status', a.status] : []),
+    ...(Number.isInteger(a.protect) ? ['--protect', String(a.protect)] : [])],
+  replay: (a) => ['replay', 'node', String(a.id), ...(a.subtree ? ['--subtree'] : [])],
+}
+
 export async function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig)
   const moduleDir = fileURLToPath(new URL('.', import.meta.url))
@@ -665,6 +726,135 @@ export async function apply(ctx, rawConfig) {
           return { ok: true, command, text: JSON.stringify(result.data, null, 2) }
         }
         return { ok: false, command, text: String(result.error || 'unknown error') }
+      },
+    })
+
+    // ---- fish_admin 工具：记忆库管理（定向遗忘/快照/节点/时间线） ----
+    const backupsDir = path.join(dataRoot, 'backups')
+    const localTs = () => {
+      const d = new Date()
+      const pad = (v) => String(v).padStart(2, '0')
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+        + `_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`
+    }
+    const snapshotPath = (name) => path.join(backupsDir, `${name}-${localTs()}.json`)
+    /** 导入路径解析：相对文件名或绝对路径都必须落在 backupsDir 内（防任意路径读写）。 */
+    const resolveSnapshotPath = (input) => {
+      const raw = String(input ?? '').trim()
+      if (raw === '') {
+        throw new Error('import 需要 path 参数：快照文件名或 backups 目录内的绝对路径')
+      }
+      const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(backupsDir, raw)
+      const rel = path.relative(path.resolve(backupsDir), abs)
+      if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        throw new Error(`path 必须位于备份目录内：${backupsDir}`)
+      }
+      return abs
+    }
+    const adminTimeout = 60000
+    ctx.tools.register({
+      name: 'fish_admin',
+      description: 'Administer the assistant\'s own long-term memory store (大肥鱼/memagent): '
+        + 'forget/unforget nodes (soft-delete, reversible; protected root/trunk/self nodes are rejected), '
+        + 'export a snapshot JSON to the backups directory, import a snapshot (mode=replace wipes '
+        + 'the store and requires confirm=true plus an automatic pre-import backup), '
+        + 'list nodes with type/status/protect filters, replay a node timeline. '
+        + 'Results are JSON text. Import/forget must be done only at the user\'s explicit request.',
+      parameters: ADMIN_TOOL_PARAMETERS,
+      output: {
+        schema: TOOL_OUTPUT_SCHEMA,
+        render: (_args, value) => [{ type: 'text', text: value.text }],
+      },
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `大肥鱼 · 管理 ${args.op}`,
+        kind: ADMIN_READ_OPS.has(args.op) ? 'read' : 'other',
+        rawInput: args.op,
+      }),
+      isConcurrencySafe: (args) => ADMIN_READ_OPS.has(args.op),
+      async execute(args) {
+        try {
+          if (args.op === 'export') {
+            fs.mkdirSync(backupsDir, { recursive: true })
+            const outPath = snapshotPath('snapshot-export')
+            const cliArgs = ADMIN_TOOL_OPS.export(args, outPath)
+            const result = await runCli(config, cliArgs, {
+              timeoutMs: adminTimeout, cwd: rt.cwd, env: baseEnv, python: rt.python,
+            })
+            const command = ['memagent', ...cliArgs].join(' ')
+            if (!result.ok) return { ok: false, command, text: String(result.error || 'unknown error') }
+            return {
+              ok: true, command,
+              text: JSON.stringify({
+                file: outPath,
+                summary: result.data?.summary ?? {},
+                hint: '完整快照 JSON 已落盘；模型上下文里只回传路径与各分区条数。',
+              }, null, 2),
+            }
+          }
+          if (args.op === 'import') {
+            const resolvedPath = resolveSnapshotPath(args.path)
+            if (!fs.existsSync(resolvedPath)) {
+              return { ok: false, command: 'dafeiyu import', text: `快照文件不存在：${resolvedPath}` }
+            }
+            const mode = String(args.mode || 'merge')
+            if (mode === 'replace') {
+              if (args.confirm !== true) {
+                return {
+                  ok: false, command: 'dafeiyu import',
+                  text: 'mode=replace 会清空 17 张记忆表且不可逆：必须显式传 confirm=true 才执行。',
+                }
+              }
+              fs.mkdirSync(backupsDir, { recursive: true })
+              const prePath = snapshotPath('snapshot-pre-import')
+              const pre = await runCli(config, ADMIN_TOOL_OPS.export(args, prePath), {
+                timeoutMs: adminTimeout, cwd: rt.cwd, env: baseEnv, python: rt.python,
+              })
+              if (!pre.ok) {
+                return {
+                  ok: false, command: 'dafeiyu import',
+                  text: `replace 前自动备份失败，已中止导入：${String(pre.error || 'unknown error')}`,
+                }
+              }
+              const cliArgs = ADMIN_TOOL_OPS.import(args, resolvedPath)
+              const result = await runCli(config, cliArgs, {
+                timeoutMs: adminTimeout, cwd: rt.cwd, env: baseEnv, python: rt.python,
+              })
+              const command = ['memagent', ...cliArgs].join(' ')
+              if (!result.ok) return { ok: false, command, text: String(result.error || 'unknown error') }
+              return {
+                ok: true, command,
+                text: JSON.stringify({ pre_backup: prePath, stats: result.data }, null, 2),
+              }
+            }
+            const cliArgs = ADMIN_TOOL_OPS.import(args, resolvedPath)
+            const result = await runCli(config, cliArgs, {
+              timeoutMs: adminTimeout, cwd: rt.cwd, env: baseEnv, python: rt.python,
+            })
+            const command = ['memagent', ...cliArgs].join(' ')
+            if (!result.ok) return { ok: false, command, text: String(result.error || 'unknown error') }
+            return { ok: true, command, text: JSON.stringify(result.data, null, 2) }
+          }
+          if (['forget', 'unforget', 'replay'].includes(args.op)
+            && !Number.isInteger(args.id)) {
+            return {
+              ok: false, command: `dafeiyu ${args.op}`,
+              text: `${args.op} 需要整数 id 参数`,
+            }
+          }
+          const cliArgs = ADMIN_TOOL_OPS[args.op](args)
+          const result = await runCli(config, cliArgs, {
+            timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python,
+          })
+          const command = ['memagent', ...cliArgs].join(' ')
+          if (result.ok) return { ok: true, command, text: JSON.stringify(result.data, null, 2) }
+          return { ok: false, command, text: String(result.error || 'unknown error') }
+        } catch (error) {
+          return {
+            ok: false, command: `dafeiyu ${args.op}`,
+            text: String((error && error.message) || error),
+          }
+        }
       },
     })
   }

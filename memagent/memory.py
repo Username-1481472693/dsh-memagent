@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
@@ -99,27 +99,44 @@ def refresh_retention(now: datetime | None = None, db_path=DEFAULT_DB) -> int:
 
 
 # ----------------------------------------------------------------- 相似度（降级）
-def tokenize(text: str) -> set[str]:
-    """无外部依赖的降级分词：ASCII 词 + CJK 单字/双字。阶段二/四可换 embedding。"""
-    tokens: set[str] = set()
+def tokenize_counts(text: str) -> Counter[str]:
+    """无外部依赖的降级分词计数：ASCII 词 + CJK 单字/双字（BM25 需要词频）。"""
+    counts: Counter[str] = Counter()
     text = text or ""
-    tokens.update(_ASCII_WORD.findall(text.lower()))
+    counts.update(_ASCII_WORD.findall(text.lower()))
     cjk = "".join(ch for ch in text if "\u4e00" <= ch <= "\u9fff")
     for i in range(len(cjk) - 1):
-        tokens.add(cjk[i:i + 2])
-    tokens.update(cjk)
-    return tokens
+        counts[cjk[i:i + 2]] += 1
+    counts.update(cjk)
+    return counts
+
+
+def tokenize(text: str) -> set[str]:
+    """降级分词（去重集合版，供相似度等集合运算使用）。"""
+    return set(tokenize_counts(text))
 
 
 # ----------------------------------------------------------------- 倒排索引
-def _index_node(conn, node_id: int, content: str) -> None:
-    """刷新单个节点的 token 索引条目（先清后插）。"""
+def _index_node(conn, node_id: int, content: str,
+                has_tf: bool | None = None) -> None:
+    """刷新单个节点的 token 索引条目（先清后插；tf 记录词频）。
+
+    has_tf=None 时自动探测（v9 迁移前的旧库无 tf 列，退化为存在性索引）。
+    """
     conn.execute("DELETE FROM node_index WHERE node_id=?", (node_id,))
-    tokens = list(tokenize(content))
-    if tokens:
+    counts = tokenize_counts(content)
+    if not counts:
+        return
+    if has_tf is None:
+        has_tf = "tf" in {row[1] for row in conn.execute("PRAGMA table_info(node_index)")}
+    if has_tf:
+        conn.executemany(
+            "INSERT OR REPLACE INTO node_index(token, node_id, tf) VALUES (?,?,?)",
+            [(t, node_id, c) for t, c in counts.items()])
+    else:
         conn.executemany(
             "INSERT OR IGNORE INTO node_index(token, node_id) VALUES (?,?)",
-            [(t, node_id) for t in tokens])
+            [(t, node_id) for t in counts])
 
 
 def refresh_node_index(node_id: int, db_path=DEFAULT_DB) -> None:
@@ -139,9 +156,13 @@ def rebuild_index(db_path=DEFAULT_DB) -> int:
     conn = db.connect(db_path)
     try:
         conn.execute("DELETE FROM node_index")
+        has_tf = "tf" in {row[1] for row in conn.execute("PRAGMA table_info(node_index)")}
         rows = conn.execute("SELECT id, content FROM nodes").fetchall()
         for r in rows:
-            _index_node(conn, r["id"], r["content"])
+            _index_node(conn, r["id"], r["content"], has_tf=has_tf)
+        if has_tf:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('index_tf_pending', '0')")
         conn.commit()
         return conn.execute("SELECT COUNT(*) FROM node_index").fetchone()[0]
     finally:
@@ -390,20 +411,92 @@ def _apply_cluster(items: list[dict], injections: list[dict], limit: int,
 
 
 # ----------------------------------------------------------------- recall / write
+def _lexical_rank(conn, q_counts: Counter[str], k1: float, b: float,
+                  top_k: int = 50) -> list[tuple[int, float]]:
+    """BM25 词面通道：返回按 BM25 降序的 (node_id, score) Top-K。
+
+    兼容旧库（node_index 尚无 tf 列时按词频 1 退化），迁移前的库也能安全查询。
+    """
+    q_tokens = [t for t in q_counts if q_counts[t] > 0]
+    if not q_tokens:
+        return []
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(node_index)")}
+    has_tf = "tf" in cols
+    N = conn.execute("SELECT COUNT(DISTINCT node_id) FROM node_index").fetchone()[0] or 1
+    if has_tf:
+        dl_rows = conn.execute(
+            "SELECT node_id, SUM(tf) AS dl FROM node_index GROUP BY node_id").fetchall()
+    else:
+        dl_rows = conn.execute(
+            "SELECT node_id, COUNT(*) AS dl FROM node_index GROUP BY node_id").fetchall()
+    dl = {row["node_id"]: int(row["dl"]) for row in dl_rows}
+    avgdl = sum(dl.values()) / len(dl) if dl else 1.0
+    ph = ",".join("?" * len(q_tokens))
+    df = {row["token"]: row["df"] for row in conn.execute(
+        f"SELECT token, COUNT(*) AS df FROM node_index WHERE token IN ({ph}) "
+        f"GROUP BY token", q_tokens).fetchall()}
+    if not df:
+        return []
+    tf_col = "i.tf" if has_tf else "1"
+    cand_rows = conn.execute(
+        f"SELECT i.node_id, i.token, {tf_col} AS tf FROM node_index i "
+        f"JOIN nodes n ON n.id = i.node_id AND n.status='active' "
+        f"WHERE i.token IN ({ph})", q_tokens).fetchall()
+    scores: dict[int, float] = {}
+    for row in cand_rows:
+        tf = max(1, int(row["tf"]))
+        idf = math.log(1 + (N - df[row["token"]] + 0.5) / (df[row["token"]] + 0.5))
+        doc = tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl.get(row["node_id"], 1) / avgdl))
+        qtf = q_counts.get(row["token"], 1)
+        qpart = qtf * (k1 + 1) / (qtf + k1)
+        scores[row["node_id"]] = scores.get(row["node_id"], 0.0) + idf * doc * qpart
+    return sorted(scores.items(), key=lambda x: -x[1])[:top_k]
+
+
 def recall(query: str, context: list[str] | None = None, limit: int = 8,
            db_path=DEFAULT_DB,
            suppressions: list[dict] | None = None,
            boost_map: dict[int, float] | None = None,
            focus_core: bool = False,
            breadth: str | None = None) -> list[dict]:
-    """树检索 + 短期缓冲加权，返回 <= 8 条；命中节点写回访问与衰减。
+    """混合检索：词面（BM25）/ 价值 / 当日 turns 三通道 → RRF 融合 → 名额截断。
 
-    - suppressions：负向钩子抑制项 [{target_id, factor}]，命中节点分 ×factor。
-    - boost_map：注意力残留 {node_id: boost}，命中节点分 ×boost。
+    - 通道一 词面：倒排索引 + BM25（k1/b 可调）取 Top-50，按名次参与融合。
+    - 通道二 价值：全体 active 节点按 0.6·sim + 0.25·retention + 0.15·recency
+      （focus_core 时 +0.15·importance）排序；sim=0 不再整条丢弃（价值兜底）；
+      suppress 边惩罚与 boost/suppressions 作用于此通道。
+    - 通道三 turns：当日原始回合为**独立固定名额通道**（默认 2 席，
+      breadth low/med/high = 1/2/3；席位内按新近度，名额调 0 即关闭），
+      其余席位全部留给记忆节点——刚说过的话始终保底可见。
+    - RRF：词面/价值两通道按名次融合，score = Σ w/(k+rank)；w 与 k、
+      BM25 参数、turns 名额、总上限全部读 params 表，
+      未设置时用出厂默认（与旧版行为一致的数值）。
+
+    - suppressions：负向钩子抑制项 [{target_id, factor}]，命中节点价值分 ×factor。
+    - boost_map：注意力残留 {node_id: boost}，命中节点价值分 ×boost。
     - focus_core：True 时高 importance 节点加权（窄化注意力偏核心）。
-    - breadth：'low'/'med'/'high'，控制短期缓冲取数（low=2, med=10, high=100）。
+    - breadth：'low'/'med'/'high'，控制当日 turns 的名额（1/2/3）。
     """
-    limit = max(1, min(int(limit), _RECALL_LIMIT_MAX))
+    from . import system as _sys  # 局部导入：system 不 import memory，无循环
+
+    limit_max = _sys.get_param_int("recall_limit_max", 8, db_path=db_path)
+    limit = max(1, min(int(limit), limit_max))
+    k1 = _sys.get_param_float("bm25_k1", 1.2, db_path=db_path)
+    b = _sys.get_param_float("bm25_b", 0.75, db_path=db_path)
+    rrf_k = _sys.get_param_float("rrf_k", 60.0, db_path=db_path)
+    w_lex = _sys.get_param_float("rrf_w_lex", 0.5, db_path=db_path)
+    w_value = _sys.get_param_float("rrf_w_value", 0.5, db_path=db_path)
+    slots_cfg = _sys.get_param_json(
+        "recall_turn_slots", {"low": 1, "med": 2, "high": 3, "default": 2},
+        db_path=db_path) or {}
+    if not isinstance(slots_cfg, dict):
+        slots_cfg = {"low": 1, "med": 2, "high": 3, "default": 2}
+    try:
+        turn_slots = max(0, int(slots_cfg.get(
+            breadth or "default", slots_cfg.get("default", 2))))
+    except (TypeError, ValueError):
+        turn_slots = 2
+
     now = datetime.now()
     sup_map: dict[int, float] = {}
     for s in (suppressions or []):
@@ -412,29 +505,22 @@ def recall(query: str, context: list[str] | None = None, limit: int = 8,
         except (KeyError, TypeError, ValueError):
             continue
     boost = boost_map or {}
-    turn_limit = {"low": 2, "med": 10}.get(breadth or "high", 100)
     conn = db.connect(db_path)
     try:
-        # 1) 长期树检索：倒排索引取候选（token 重合数排序取前 200，避免全表扫描）；
-        #    索引为空（旧库首次）时退回全表扫描，daily 会全量重建索引
-        q_tokens = list(tokenize(query))
-        indexed = conn.execute("SELECT COUNT(*) FROM node_index").fetchone()[0]
-        if indexed and q_tokens:
-            placeholders = ",".join("?" * len(q_tokens))
-            candidates = conn.execute(
-                f"SELECT n.*, COUNT(*) AS _overlap FROM node_index i "
-                f"JOIN nodes n ON n.id = i.node_id AND n.status='active' "
-                f"WHERE i.token IN ({placeholders}) "
-                f"GROUP BY i.node_id ORDER BY _overlap DESC LIMIT 200",
-                q_tokens).fetchall()
-        else:
-            candidates = conn.execute(
-                "SELECT * FROM nodes WHERE status='active'").fetchall()
-        node_items: list[dict] = []
-        for r in candidates:
+        # 旧库迁移后的词频回填标记：未回填前先补一次（幂等，rebuild 清标记）
+        pending = conn.execute(
+            "SELECT value FROM meta WHERE key='index_tf_pending'").fetchone()
+        if pending is not None and pending[0] == "1":
+            rebuild_index(db_path=db_path)
+
+        # ---- 通道一：词面 BM25 ----
+        q_counts = tokenize_counts(query)
+        lexical = _lexical_rank(conn, q_counts, k1, b, top_k=50)
+
+        # ---- 通道二：价值（全体 active 节点，sim=0 也不丢弃）----
+        value_items: list[dict] = []
+        for r in conn.execute("SELECT * FROM nodes WHERE status='active'").fetchall():
             sim = similarity(query, r["content"])
-            if sim <= 0.0:
-                continue
             last_access = _parse_dt(r["last_access"])
             created_at = _parse_dt(r["created_at"])
             anchor = last_access or created_at
@@ -443,9 +529,9 @@ def recall(query: str, context: list[str] | None = None, limit: int = 8,
             score = 0.6 * sim + 0.25 * r["retention"] + 0.15 * recency
             if focus_core:
                 score += 0.15 * float(r["importance"])
-            b = boost.get(r["id"])
-            if b is not None:
-                score *= float(b)
+            bb = boost.get(r["id"])
+            if bb is not None:
+                score *= float(bb)
             factor = sup_map.get(r["id"])
             if factor is not None:
                 score *= factor
@@ -454,22 +540,22 @@ def recall(query: str, context: list[str] | None = None, limit: int = 8,
                 "content": r["content"], "score": round(score, 4),
                 "confidence": float(r["confidence"]),
             }
-            if b is not None:
+            if bb is not None:
                 item["boosted"] = True
-                item["boost"] = float(b)
+                item["boost"] = float(bb)
             if factor is not None:
                 item["suppressed"] = True
                 item["suppressed_factor"] = factor
-            node_items.append(item)
+            value_items.append(item)
 
-        # 1.5) 干扰抑制边：同现的低分节点压低（规则，参数见 consolidate.SUPPRESS_SCORE_FACTOR）
+        # 干扰抑制边：同现的低分节点压低（规则，参数见 consolidate.SUPPRESS_SCORE_FACTOR）
         edge_pairs = [(r["source_id"], r["target_id"]) for r in conn.execute(
             "SELECT source_id, target_id FROM edges "
             "WHERE edge_type='suppress' AND status='active'").fetchall()]
         if edge_pairs:
             from . import consolidate as _consolidate
             factor = _consolidate.SUPPRESS_SCORE_FACTOR
-            by_id = {it["id"]: it for it in node_items}
+            by_id = {it["id"]: it for it in value_items}
             for ea, eb in edge_pairs:
                 ia, ib = by_id.get(ea), by_id.get(eb)
                 if ia is None or ib is None or ia["score"] == ib["score"]:
@@ -479,27 +565,48 @@ def recall(query: str, context: list[str] | None = None, limit: int = 8,
                 loser["edge_suppressed"] = True
                 loser["edge_suppress_factor"] = factor
 
-        # 2) 短期缓冲加权：当日原始 turn，按新近度；breadth 控制取数
+        value_items.sort(key=lambda x: -x["score"])
+        node_by_id = {it["id"]: it for it in value_items}
+
+        # ---- 通道三：当日 turns（按新近度排名）----
         turn_items: list[dict] = []
         today = _day_of(now)
         for r in conn.execute(
-                "SELECT * FROM turns WHERE day=? ORDER BY id DESC LIMIT ?",
-                (today, turn_limit)).fetchall():
+                "SELECT * FROM turns WHERE day=? ORDER BY id DESC LIMIT 50",
+                (today,)).fetchall():
             ts = _parse_dt(r["timestamp"])
             age_days = (now - ts).total_seconds() / 86400.0 if ts else 1.0
-            recency = math.exp(-age_days)
             turn_items.append({
                 "id": r["id"], "source": "turn",
-                "content": r["user_msg"], "score": round(recency, 4),
+                "content": r["user_msg"], "score": round(math.exp(-age_days), 4),
                 "confidence": 1.0,
             })
 
-        merged = turn_items + node_items
-        merged.sort(key=lambda x: (-x["score"], x["source"]))
-        result = merged[:limit]
+        # ---- RRF 融合（按名次）：score = Σ w/(k+rank) ----
+        # 词面/价值两通道融合；turns 是独立固定名额通道，不参与名次竞争。
+        lex_ranked = [node_by_id[nid] for nid, _ in lexical if nid in node_by_id]
+        channels = [(lex_ranked, w_lex), (value_items, w_value)]
+        fused_score: dict[str, float] = {}
+        fused_item: dict[str, dict] = {}
+        for ranked, w in channels:
+            for rank, it in enumerate(ranked, start=1):
+                key = f"n{it['id']}"
+                fused_score[key] = fused_score.get(key, 0.0) + w / (rrf_k + rank)
+                if key not in fused_item:
+                    fused_item[key] = it
+        ordered = sorted(fused_score.items(), key=lambda x: -x[1])
 
-        # 3) 写回被召回节点的访问计数与 retention 衰减；
-        #    仅低置信节点标记「待失真重构」（选择性标记，防每日全量重写）
+        # ---- 名额与截断：turns 固定 recall_turn_slots 席，其余留给记忆节点 ----
+        reserved = turn_items[:min(turn_slots, len(turn_items))]
+        nodes_ordered: list[dict] = []
+        for key, score in ordered:
+            item = dict(fused_item[key])
+            item["score"] = round(score, 4)
+            nodes_ordered.append(item)
+        result = (reserved + nodes_ordered)[:limit]
+
+        # 写回被召回节点的访问计数与 retention 衰减；
+        # 仅低置信节点标记「待失真重构」（选择性标记，防每日全量重写）
         for it in result:
             if it["source"] != "node":
                 continue

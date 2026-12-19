@@ -76,7 +76,9 @@ function capture(command, args, timeoutMs = 120000) {
   })
 }
 
-const SNAPSHOT_RE = /^snapshot-\d{4}-\d{2}-\d{2}\.json$/u
+// 手动导出 / import replace 前的自动备份（snapshot-export-*.json /
+// snapshot-pre-import-*.json）也进每日归档：统一以 snapshot- 开头即可。
+const SNAPSHOT_RE = /^snapshot-.*\.json$/u
 const DB_SIDECARS = ['', '-wal', '-shm']
 
 function isFile(abs) {

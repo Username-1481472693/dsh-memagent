@@ -20,6 +20,8 @@ const bundled = path.join(
   process.env.USERPROFILE || os.homedir(),
   '.dsh', 'dsh-runtimes', 'dsh-primary-runtime',
   'dependencies', 'python', 'python.exe')
+// 捆绑运行时存在则用捆绑，否则交给 pickPython 的 PATH 兜底（环境无关）
+const python = fs.existsSync(bundled) ? bundled : ''
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sleep-'))
 const dbPath = path.join(tmpHome, 'mem.db')
@@ -55,7 +57,7 @@ async function main() {
   }
 
   const config = {
-    pythonPath: bundled,
+    pythonPath: python,
     cwd: root,
     dbPath,
     turnEnabled: true,
@@ -148,7 +150,7 @@ async function main() {
     assert.deepEqual(wordsIn(wordFile), ['安睡'], '退化 replace 应替换而非追加')
 
     // ---------- 10) 真实 turn 命令仍可用（确认隔离库可写） ----------
-    const turn = await runCli(config, ['turn', '--query', '你好'], { python: bundled, cwd: root })
+    const turn = await runCli(config, ['turn', '--query', '你好'], { python, cwd: root })
     assert.ok(turn.ok, '隔离库下 turn 应成功: ' + JSON.stringify(turn.error || turn))
 
     console.log('睡觉触发词测试全部通过 ✓')

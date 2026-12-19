@@ -1036,6 +1036,12 @@ def import_snapshot(path: str, mode: str = "merge",
         conn.commit()
     finally:
         conn.close()
+    # 收尾：重建倒排索引（node_index 是 nodes 的派生表）。
+    # - merge：新导入的节点此前缺索引行，在下一次 daily 前检索不到，这里补齐；
+    # - replace：旧索引行随旧节点一起作废，这里按新节点全量重建（连清带建）。
+    # 必须在 conn 关闭后另开连接执行（rebuild 会整表 DELETE）。
+    from . import memory as _memory
+    _memory.rebuild_index(db_path=db_path)
     return stats
 
 
