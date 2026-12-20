@@ -32,8 +32,8 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // ---- 极简 i18n（按浏览器语言；可见文案走这里，不 import 宿主 locale 服务）----
-    const T = {
+    // ---- 极简 i18n（按浏览器语言；中文优先：zh 直接用中文键名，en 查字典）----
+    const EN = {
       状态概览: 'Status', 只读由插件实时汇报: 'Read-only, reported live by the plugin',
       常用开关: 'Common switches', 整理节奏: 'Consolidation', 存储与备份: 'Storage & backup',
       主动开口: 'Proactive speech', 记忆检索调优: 'Memory recall tuning',
@@ -42,7 +42,7 @@ window.__ModuleLoader__.load({
       保存: 'Save', 放弃修改: 'Discard', 有未保存的修改: 'Unsaved changes',
       立即导出同步: 'Export / sync now', 添加任务: 'Add task', 添加副本位置: 'Add copy location',
       删除: 'Delete', 启用: 'Enabled', 已锁定: 'Locked', 解锁: 'Unlock',
-      锁定: 'Lock', AI可自行调整: 'AI may self-adjust',
+      锁定: 'Lock', AI可自行调整: 'AI may self-adjust', AI不可调: 'Not AI-adjustable', 任务: 'Task',
       插件状态: 'Plugin', 模型环回桥: 'Model bridge', 记忆库: 'Database',
       结构节点今日对话: 'Schema / nodes / turns', 备份: 'Backups', 上次整理: 'Last consolidation',
       触发词来源: 'Trigger words from', 从未整理: 'never', 运行中: 'running', 未在跑: 'not running',
@@ -55,34 +55,8 @@ window.__ModuleLoader__.load({
       当前生效值: 'effective now', 保存值: 'saved value',
       说明: 'Note', 刷新: 'Refresh',
     }
-    const L = {
-      zh: T,
-      en: {
-        状态概览: 'Status', 只读由插件实时汇报: 'Read-only, reported live by the plugin',
-        常用开关: 'Common switches', 整理节奏: 'Consolidation', 存储与备份: 'Storage & backup',
-        主动开口: 'Proactive speech', 记忆检索调优: 'Memory recall tuning',
-        记忆机制参数: 'Memory mechanics', 模型端点: 'Model endpoint', 运行环境: 'Runtime',
-        全部引擎参数: 'All engine parameters', 帮助说明: 'Help',
-        保存: 'Save', 放弃修改: 'Discard', 有未保存的修改: 'Unsaved changes',
-        立即导出同步: 'Export / sync now', 添加任务: 'Add task', 添加副本位置: 'Add copy location',
-        删除: 'Delete', 启用: 'Enabled', 已锁定: 'Locked', 解锁: 'Unlock',
-        锁定: 'Lock', AI可自行调整: 'AI may self-adjust',
-        插件状态: 'Plugin', 模型环回桥: 'Model bridge', 记忆库: 'Database',
-        结构节点今日对话: 'Schema / nodes / turns', 备份: 'Backups', 上次整理: 'Last consolidation',
-        触发词来源: 'Trigger words from', 从未整理: 'never', 运行中: 'running', 未在跑: 'not running',
-        已找到: 'found', 未找到: 'not found', 分钟: 'min', 份: 'copies', 项: 'items', 天: 'days',
-        默认: 'default', 范围: 'range', 当前值: 'current', 默认值: 'default value',
-        搜索参数名说明: 'Search params…', 已保存: 'Saved', 保存失败: 'Save failed',
-        正在加载: 'Loading…', 加载失败: 'Failed to load', 重试: 'Retry',
-        关闭: 'off', 开启: 'on',
-        已保存插件重载中: 'Saved. The plugin is reloading…',
-        当前生效值: 'effective now', 保存值: 'saved value',
-        说明: 'Note', 刷新: 'Refresh',
-      },
-    }
     const zh = () => (navigator.language || 'en').toLowerCase().startsWith('zh')
-    const dict = () => (zh() ? L.zh : L.en)
-    const t = (k) => dict()[k] ?? k
+    const t = (k) => (zh() ? k : (EN[k] ?? k))
 
     // ---- 通用控件（只用 --dsw-alias-* token，不 import 宿主组件）----
     function Switch({ checked, onChange, disabled, title }) {
@@ -467,7 +441,7 @@ window.__ModuleLoader__.load({
                 setRt((r) => { r.notices.desktop = v })
               },
             }), '③ 桌面通知 ', h(Badge, { kind: 'warn' }, '依赖浏览器通知，不可用则降级为②')),
-        ),
+          )),
         // ---- 存储与备份 ----
         h(Section, { title: t('存储与备份'), sub: '管理工具只允许改：保存位置（含副本）+ 保留份数（≥10）' },
           h(Item, {
@@ -544,8 +518,8 @@ window.__ModuleLoader__.load({
               className: 'dm-input', type: 'number', min: 60000, step: 60000, value: draft.config.pulseEveryMs,
               onChange: (e) => setCfg('pulseEveryMs', Number(e.target.value) || 1800000),
             }),
-            draft.runtime.pulseEffectiveMs !== draft.runtime.pulseSavedMs
-              ? h(Badge, { kind: 'warn' }, `${t('当前生效值')} ${Math.round(draft.runtime.pulseEffectiveMs / 60000)} ${t('分钟')}（AI 改的内存值，重启回落）`)
+            draft.runtime.pulseEveryMs !== draft.runtime.pulseSavedMs
+              ? h(Badge, { kind: 'warn' }, `${t('当前生效值')} ${Math.round(draft.runtime.pulseEveryMs / 60000)} ${t('分钟')}（AI 改的内存值，重启回落）`)
               : null,
             h(Badge, null, `${t('保存值')} ${Math.round(draft.runtime.pulseSavedMs / 60000)} ${t('分钟')}`),
             h(AiToggle, {
