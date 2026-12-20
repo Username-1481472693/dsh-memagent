@@ -784,7 +784,7 @@ window.__ModuleLoader__.load({
         h('path', { d: 'M8.2 13.2 q2.6 1.4 5.4 0', stroke: '#14171d', strokeWidth: 1.2, fill: 'none', 'stroke-linecap': 'round' }))
     }
 
-    /** 左侧栏入口点击后打开的主区页面（与插件详情页共用同一张配置卡）。 */
+    /** 左侧栏入口点击后打开的主区页面（配置卡只放这里）。 */
     function PanelPage() {
       return h(Root, { view: 'main' })
     }
@@ -793,20 +793,9 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       apply(ctx) {
         ctx.effect(mountCss, 'dsh-memagent: ui css')
-        // 插件详情页（bundle 页描述下方 + 行配置页）
-        ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
-          name: 'plugins.bundle.config',
-          key: 'dsh-memagent',
-        }, (slotProps) => (slotProps && slotProps.view === 'summary'
-          ? h(Summary)
-          : h(Root, { view: 'page' }))))
-        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
-          name: 'plugins.row.config',
-          key: 'dsh-memagent#dafeiyu',
-        }, (slotProps) => (slotProps && slotProps.view === 'summary'
-          ? h(Summary)
-          : h(Root, { view: 'page' }))))
-        // 左侧栏入口：图标 + 主区配置页（free-search 同款机制）
+        // 左侧栏入口：图标 + 主区配置页（free-search 同款机制）。
+        // 插件详情页不再挂配置卡——详情页只展示 meta.detail 特性图与组件列表，
+        // 避免长表单把详情页撑死、影响滚动；配置一律走左侧栏「大肥鱼记忆」入口。
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist',
           id: 'dsh-memagent',
