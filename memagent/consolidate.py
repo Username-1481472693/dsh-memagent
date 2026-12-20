@@ -1355,7 +1355,10 @@ def run_daily(now: datetime | None = None, db_path=DEFAULT_DB,
         # 步骤11.5 意图队列保洁：已注入超期 → dropped
         step = "intents"
         from . import system as _sys
-        summary["intents_dropped"] = _sys.drop_stale_intents(db_path=db_path)
+        # 0.1.2：接线 intent_keep_days（此前注册了参数却一直写死 7 天）
+        keep_days = int(_sys.get_param_int("intent_keep_days", 7, db_path=db_path))
+        summary["intents_dropped"] = _sys.drop_stale_intents(days=keep_days,
+                                                             db_path=db_path)
 
         # 消费标记（全部整理完成后；只标记本次读到的 id）
         step = "consume"
@@ -1366,6 +1369,15 @@ def run_daily(now: datetime | None = None, db_path=DEFAULT_DB,
         # 步骤12 每日快照备份（整理完成后状态）
         step = "backup"
         summary["backup"] = _daily_backup(now, db_path)
+        # 0.1.2：记录上次整理时间（meta.last_daily），供整理触发器补跑判断与状态概览
+        conn = db.connect(db_path)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_daily', ?)",
+                (_now_iso(now),))
+            conn.commit()
+        finally:
+            conn.close()
         return summary
     except Exception as e:  # noqa: BLE001 —— 每日整理任何环节失败都回 JSON 错误
         return {"now": _now_iso(now), "step": step,

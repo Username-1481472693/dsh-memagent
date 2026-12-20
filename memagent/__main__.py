@@ -116,7 +116,7 @@ def main(argv=None) -> int:
 
     r = sp("recall")
     r.add_argument("query")
-    r.add_argument("--limit", type=int, default=8)
+    r.add_argument("--limit", type=int, default=None)
 
     w = sp("write")
     w.add_argument("--session", required=True)
@@ -136,7 +136,10 @@ def main(argv=None) -> int:
     tn.add_argument("--parallel-tasks", type=int, default=None)
     tn.add_argument("--valence-delta", type=float, default=None)
     tn.add_argument("--arousal-delta", type=float, default=None)
-    tn.add_argument("--limit", type=int, default=8)
+    tn.add_argument("--limit", type=int, default=None)
+
+    # ---- 只读状态（插件页状态概览 / 整理触发器）----
+    sp("status")
 
     dly = sp("daily")
     dly.add_argument("--no-dream", action="store_true", dest="no_dream")
@@ -329,6 +332,8 @@ def _dispatch(args, dbp) -> int:
     if args.cmd == "init":
         db.init_db(dbp)
         _out({"ok": True})
+    elif args.cmd == "status":
+        _out(system.status_report(db_path=dbp))
     elif args.cmd == "recall":
         _out(memory.recall(args.query, limit=args.limit, db_path=dbp))
     elif args.cmd == "write":

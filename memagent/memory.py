@@ -388,9 +388,15 @@ def pull_cluster(target_id: int, radius: int | float = 1,
 
 def _apply_cluster(items: list[dict], injections: list[dict], limit: int,
                    db_path) -> list[dict]:
-    """情境锚触发时把记忆簇并入召回结果（按分排序后截断 limit）。"""
+    """情境锚触发时把记忆簇并入召回结果（按分排序后截断 limit）。
+
+    limit 为 None 时按参数 recall_limit_max 兜底（0.1.2：调用方默认值参数化）。"""
     from . import system as _sys
     default_radius = _sys.get_param_float("cluster_radius", 1, db_path=db_path)
+    limit_max = _sys.get_param_int("recall_limit_max", _RECALL_LIMIT_MAX,
+                                   db_path=db_path)
+    if limit is None:
+        limit = limit_max
     cluster_items: list[dict] = []
     for inj in (injections or []):
         if inj.get("hook_type") == "context_anchor" and inj.get("target_id") is not None:
@@ -406,7 +412,7 @@ def _apply_cluster(items: list[dict], injections: list[dict], limit: int,
             node_like[cit["id"]] = cit
     merged = [it for it in items if it["source"] == "turn"] + list(node_like.values())
     merged.sort(key=lambda x: (-x["score"], x["source"]))
-    cap = max(1, min(int(limit), _RECALL_LIMIT_MAX))
+    cap = max(1, min(int(limit), limit_max))
     return merged[:cap]
 
 
@@ -453,7 +459,7 @@ def _lexical_rank(conn, q_counts: Counter[str], k1: float, b: float,
     return sorted(scores.items(), key=lambda x: -x[1])[:top_k]
 
 
-def recall(query: str, context: list[str] | None = None, limit: int = 8,
+def recall(query: str, context: list[str] | None = None, limit: int | None = None,
            db_path=DEFAULT_DB,
            suppressions: list[dict] | None = None,
            boost_map: dict[int, float] | None = None,
@@ -480,7 +486,8 @@ def recall(query: str, context: list[str] | None = None, limit: int = 8,
     from . import system as _sys  # 局部导入：system 不 import memory，无循环
 
     limit_max = _sys.get_param_int("recall_limit_max", 8, db_path=db_path)
-    limit = max(1, min(int(limit), limit_max))
+    # 0.1.2：limit=None 时按参数（默认 8）；显式传值仍受参数上限钳制
+    limit = limit_max if limit is None else max(1, min(int(limit), limit_max))
     k1 = _sys.get_param_float("bm25_k1", 1.2, db_path=db_path)
     b = _sys.get_param_float("bm25_b", 0.75, db_path=db_path)
     rrf_k = _sys.get_param_float("rrf_k", 60.0, db_path=db_path)
@@ -631,7 +638,7 @@ def recall(query: str, context: list[str] | None = None, limit: int = 8,
 
 
 def recall_with_hooks(query: str, context: list[str] | None = None,
-                      limit: int = 8, db_path=DEFAULT_DB) -> dict:
+                      limit: int | None = None, db_path=DEFAULT_DB) -> dict:
     """每轮统一入口：先钩子（匹配/优先级/冷却/负向抑制），再 recall 并施加抑制。
 
     返回 {memory, injections, suppressions, triggers, suppressed_log}。
@@ -656,7 +663,7 @@ def recall_with_hooks(query: str, context: list[str] | None = None,
 
 
 def recall_with_affect(query: str, context: list[str] | None = None,
-                       limit: int = 8, db_path=DEFAULT_DB,
+                       limit: int | None = None, db_path=DEFAULT_DB,
                        valence_delta: float | None = None,
                        arousal_delta: float | None = None,
                        parallel_tasks: int | None = None,

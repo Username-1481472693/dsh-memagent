@@ -1,0 +1,822 @@
+/**
+ * dsh-memagent 插件页可视化配置 UI（0.1.2）
+ *
+ * 挂在两个槽位：
+ *  - plugins.bundle.config（key = 包名 dsh-memagent）→ 包详情页描述下方
+ *  - plugins.row.config（key = dsh-memagent#dafeiyu）→ 行配置页
+ * 配置读写走自建 bridge（页面同源路径 api/dsh-memagent-settings），
+ * 不依赖 dsh-web-ui、不 require 任何 @deepseek-ai/dsh-client-ui-* 包。
+ */
+window.__ModuleLoader__.load({
+  id: 'dsh-memagent',
+  factory(require) {
+    const React = require('react')
+    const { useState, useEffect, useRef, useMemo, useCallback } = React
+    const h = React.createElement
+
+    const BRIDGE = 'api/dsh-memagent-settings'
+    const bridgeUrl = (ep) => {
+      try { return new URL(`${BRIDGE}/${ep}`, document.baseURI).toString() }
+      catch { return `/${BRIDGE}/${ep}` }
+    }
+    const post = async (ep, body) => {
+      try {
+        const r = await fetch(bridgeUrl(ep), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body || {}),
+        })
+        return r.json()
+      } catch (error) {
+        return { ok: false, code: 'network', message: String(error) }
+      }
+    }
+
+    // ---- 极简 i18n（按浏览器语言；可见文案走这里，不 import 宿主 locale 服务）----
+    const T = {
+      状态概览: 'Status', 只读由插件实时汇报: 'Read-only, reported live by the plugin',
+      常用开关: 'Common switches', 整理节奏: 'Consolidation', 存储与备份: 'Storage & backup',
+      主动开口: 'Proactive speech', 记忆检索调优: 'Memory recall tuning',
+      记忆机制参数: 'Memory mechanics', 模型端点: 'Model endpoint', 运行环境: 'Runtime',
+      全部引擎参数: 'All engine parameters', 帮助说明: 'Help',
+      保存: 'Save', 放弃修改: 'Discard', 有未保存的修改: 'Unsaved changes',
+      立即导出同步: 'Export / sync now', 添加任务: 'Add task', 添加副本位置: 'Add copy location',
+      删除: 'Delete', 启用: 'Enabled', 已锁定: 'Locked', 解锁: 'Unlock',
+      锁定: 'Lock', AI可自行调整: 'AI may self-adjust',
+      插件状态: 'Plugin', 模型环回桥: 'Model bridge', 记忆库: 'Database',
+      结构节点今日对话: 'Schema / nodes / turns', 备份: 'Backups', 上次整理: 'Last consolidation',
+      触发词来源: 'Trigger words from', 从未整理: 'never', 运行中: 'running', 未在跑: 'not running',
+      已找到: 'found', 未找到: 'not found', 分钟: 'min', 份: 'copies', 项: 'items', 天: 'days',
+      默认: 'default', 范围: 'range', 当前值: 'current', 默认值: 'default value',
+      搜索参数名说明: 'Search params…', 已保存: 'Saved', 保存失败: 'Save failed',
+      正在加载: 'Loading…', 加载失败: 'Failed to load', 重试: 'Retry',
+      关闭: 'off', 开启: 'on',
+      已保存插件重载中: 'Saved. The plugin is reloading…',
+      当前生效值: 'effective now', 保存值: 'saved value',
+      说明: 'Note', 刷新: 'Refresh',
+    }
+    const L = {
+      zh: T,
+      en: {
+        状态概览: 'Status', 只读由插件实时汇报: 'Read-only, reported live by the plugin',
+        常用开关: 'Common switches', 整理节奏: 'Consolidation', 存储与备份: 'Storage & backup',
+        主动开口: 'Proactive speech', 记忆检索调优: 'Memory recall tuning',
+        记忆机制参数: 'Memory mechanics', 模型端点: 'Model endpoint', 运行环境: 'Runtime',
+        全部引擎参数: 'All engine parameters', 帮助说明: 'Help',
+        保存: 'Save', 放弃修改: 'Discard', 有未保存的修改: 'Unsaved changes',
+        立即导出同步: 'Export / sync now', 添加任务: 'Add task', 添加副本位置: 'Add copy location',
+        删除: 'Delete', 启用: 'Enabled', 已锁定: 'Locked', 解锁: 'Unlock',
+        锁定: 'Lock', AI可自行调整: 'AI may self-adjust',
+        插件状态: 'Plugin', 模型环回桥: 'Model bridge', 记忆库: 'Database',
+        结构节点今日对话: 'Schema / nodes / turns', 备份: 'Backups', 上次整理: 'Last consolidation',
+        触发词来源: 'Trigger words from', 从未整理: 'never', 运行中: 'running', 未在跑: 'not running',
+        已找到: 'found', 未找到: 'not found', 分钟: 'min', 份: 'copies', 项: 'items', 天: 'days',
+        默认: 'default', 范围: 'range', 当前值: 'current', 默认值: 'default value',
+        搜索参数名说明: 'Search params…', 已保存: 'Saved', 保存失败: 'Save failed',
+        正在加载: 'Loading…', 加载失败: 'Failed to load', 重试: 'Retry',
+        关闭: 'off', 开启: 'on',
+        已保存插件重载中: 'Saved. The plugin is reloading…',
+        当前生效值: 'effective now', 保存值: 'saved value',
+        说明: 'Note', 刷新: 'Refresh',
+      },
+    }
+    const zh = () => (navigator.language || 'en').toLowerCase().startsWith('zh')
+    const dict = () => (zh() ? L.zh : L.en)
+    const t = (k) => dict()[k] ?? k
+
+    // ---- 通用控件（只用 --dsw-alias-* token，不 import 宿主组件）----
+    function Switch({ checked, onChange, disabled, title }) {
+      return h('label', {
+        className: 'dm-switch', title: title || '', style: disabled ? { opacity: .45, cursor: 'not-allowed' } : null,
+      },
+        h('input', { type: 'checkbox', checked: !!checked, disabled: !!disabled, onChange: (e) => onChange && onChange(e.target.checked) }),
+        h('span', { className: 'dm-slider' }))
+    }
+
+    function LockBtn({ locked, onClick, title }) {
+      return h('button', {
+        className: `dm-lock${locked ? ' locked' : ''}`, type: 'button',
+        title: title || (locked ? t('已锁定') : t('锁定')),
+        onClick: () => onClick && onClick(!locked),
+      }, locked ? '🔒' : '🔓')
+    }
+
+    function Badge({ kind, children }) {
+      return h('span', { className: `dm-badge ${kind || ''}` }, children)
+    }
+
+    function Section({ title, sub, collapsed: initiallyCollapsed, children }) {
+      const [collapsed, setCollapsed] = useState(!!initiallyCollapsed)
+      return h('div', { className: 'dm-card' },
+        h('div', { className: 'dm-card-head', onClick: () => setCollapsed(!collapsed) },
+          h('span', { className: 'dm-title' }, title),
+          sub ? h('span', { className: 'dm-sub' }, sub) : null,
+          h('span', { className: 'dm-chev' }, collapsed ? '▸' : '▾')),
+        collapsed ? null : h('div', { className: 'dm-card-body' }, children))
+    }
+
+    function Item({ name, keyName, badges, hint, children, warn }) {
+      return h('div', { className: 'dm-item' },
+        h('div', { className: 'dm-row1' },
+          h('span', { className: 'dm-name' }, name),
+          keyName ? h('span', { className: 'dm-key' }, keyName) : null,
+          (badges || []).map((b, i) => h(Badge, { kind: b.kind, key: i }, b.text)),
+          h('span', { className: 'dm-dot', style: { display: 'none' } })),
+        hint ? h('div', { className: `dm-hint${warn ? ' warn' : ''}` }, hint) : null,
+        h('div', { className: 'dm-controls' }, children))
+    }
+
+    function AiToggle({ checked, onChange, defaultOn }) {
+      return h('span', { className: 'dm-ai' },
+        h('span', { className: 'dm-ai-badge' }, defaultOn ? `${t('AI可自行调整')}（默认开）` : t('AI可自行调整')),
+        h(Switch, { checked, onChange, title: t('AI可自行调整') }))
+    }
+
+    function SubRow({ label, locked, onLock, children }) {
+      return h('div', { className: `dm-subrow${locked ? ' locked' : ''}` },
+        h('span', { className: 'dm-sub-name' }, label),
+        children,
+        onLock ? h(LockBtn, { locked, onClick: onLock }) : null)
+    }
+
+    function Toast({ msg, kind }) {
+      if (!msg) return null
+      return h('div', { className: `dm-toast ${kind || 'ok'}` }, msg)
+    }
+
+    // ---- 参数中文名 / 说明（按 param key）----
+    const P = {
+      temp_intent_days: ['临时意图有效期', '临时意图钩子默认有效天数（进阶）'],
+      match_threshold: ['钩子匹配阈值', '调低 = 钩子更容易触发（也可能过度联想）；调高 = 更严格'],
+      cluster_radius: ['情境锚召回半径', '情境锚触发时把关联记忆簇拉几跳进来，调大 = 更发散'],
+      sleep_decay_factor: ['钩子衰减系数', '钩子长期不触发时的降权衰减系数（进阶）'],
+      cooldown_minutes: ['钩子冷却时间', '钩子默认冷却分钟（进阶）'],
+      drive_abandon_days: ['目标放弃天数', 'drive 长期未决的放弃天数（进阶）'],
+      inject_char_budget: ['注入字符预算', '每轮注入记忆的字符预算，超出截断。调大 = 带更多记忆（也占上下文），调小 = 更聚焦'],
+      intent_inject_count: ['每轮意图条数', '每轮注入「你之前想弄清楚的事」最多几条'],
+      intent_daily_cap: ['每日意图上限', '好奇心引擎每天最多生成几条新意图'],
+      intent_keep_days: ['意图保留天数', '已注入意图保留天数（超期 dropped）'],
+      pulse_quiet_start: ['静默时段开始', '这段时间她不会主动开口（支持跨午夜）'],
+      pulse_quiet_end: ['静默时段结束', '静默时段结束时间'],
+      pulse_min_gap_minutes: ['开口最小间隔', '两次主动开口最小间隔。调大 = 更安静；0 = 不限制'],
+      pulse_daily_cap: ['每日开口上限', '每日主动开口次数上限。0 = 完全关闭主动开口'],
+      pulse_recent_turn_gate_minutes: ['刚聊过不打扰', '你刚聊过 N 分钟内她不开口。调大 = 更克制'],
+      pulse_dedup_days: ['开场白去重天数', '相同开场白 N 天内不重复'],
+      backup_keep_days: ['每日快照保留天数', '每日快照按天轮转（备份类设置不开放 AI 调整）'],
+      goal_dormant_days: ['目标休眠天数', '低驱目标 N 天未更新转休眠（进阶）'],
+      goal_dormant_drive: ['目标休眠阈值', '转休眠的 drive 上限（进阶）'],
+      belief_daily_cap: ['信念候选上限', '每日信念候选上限（人工审核，进阶）'],
+      recall_limit_max: ['每轮召回上限', '每轮召回总条数上限（含当日对话席位）'],
+      recall_turn_slots: ['当日对话席位', '当日原始对话的固定席位（低/中/高/默认四档）。调大 = 刚聊过的话更多、记忆节点席位变少；0 = 关闭'],
+      rrf_k: ['排序平滑常数', '调大 = 名次差距影响变小（排名更均衡）；调小 = 第一名更占优'],
+      rrf_w_lex: ['词面权重', '词面通道在融合里的权重：更信「字面对得上」'],
+      rrf_w_value: ['价值权重', '价值通道在融合里的权重：更信「记忆本身重要」'],
+      bm25_k1: ['词频饱和速度', 'BM25 词频饱和速度（偏专业，默认即可）'],
+      bm25_b: ['长度归一', 'BM25 文档长度归一（偏专业，默认即可）'],
+      modulate_map: ['输出调制映射', '情绪→语气/输出参数的阈值映射（人格类，AI 不可调）'],
+      seed: ['人格种子', 'values/interests/voice 人格底座（人格类，AI 不可调）'],
+    }
+    const pLabel = (key) => (P[key] ? P[key][0] : key)
+    const pHint = (key) => (P[key] ? P[key][1] : '')
+
+    // ---- 分区 → 参数键分组 ----
+    const GROUPS = {
+      proactive: ['pulse_quiet_start', 'pulse_quiet_end', 'pulse_min_gap_minutes',
+        'pulse_daily_cap', 'pulse_recent_turn_gate_minutes', 'pulse_dedup_days'],
+      recall: ['inject_char_budget', 'intent_inject_count', 'intent_daily_cap',
+        'cluster_radius', 'match_threshold', 'recall_limit_max', 'recall_turn_slots',
+        'rrf_k', 'rrf_w_lex', 'rrf_w_value', 'bm25_k1', 'bm25_b'],
+      mechanics: ['temp_intent_days', 'sleep_decay_factor', 'cooldown_minutes',
+        'drive_abandon_days', 'goal_dormant_days', 'goal_dormant_drive',
+        'belief_daily_cap', 'intent_keep_days'],
+      storage: ['backup_keep_days'],
+    }
+    const RANGES = {
+      temp_intent_days: [1, 365, 1], match_threshold: [0, 1, 0.05], cluster_radius: [0, 10, 1],
+      sleep_decay_factor: [0, 1, 0.05], cooldown_minutes: [0, 10080, 1],
+      drive_abandon_days: [1, 3650, 1], inject_char_budget: [100, 10000, 100],
+      intent_inject_count: [1, 5, 1], intent_daily_cap: [0, 10, 1],
+      intent_keep_days: [1, 90, 1], pulse_min_gap_minutes: [0, 10080, 10],
+      pulse_daily_cap: [0, 10, 1], pulse_recent_turn_gate_minutes: [0, 10080, 10],
+      pulse_dedup_days: [0, 90, 1], backup_keep_days: [1, 365, 1],
+      goal_dormant_days: [1, 365, 1], goal_dormant_drive: [0, 1, 0.05],
+      belief_daily_cap: [0, 5, 1], recall_limit_max: [1, 20, 1],
+      rrf_k: [1, 1000, 1], rrf_w_lex: [0, 1, 0.1], rrf_w_value: [0, 1, 0.1],
+      bm25_k1: [0, 5, 0.1], bm25_b: [0, 1, 0.05],
+    }
+    const TIME_KEYS = new Set(['pulse_quiet_start', 'pulse_quiet_end'])
+
+    // ---- 可编辑性 / AI 可调标记 ----
+    const isAiParam = (key, data) => (data?.runtime?.aiParamKeys || []).includes(key)
+    const aiDefaultOn = (key, data) => (data?.runtime?.aiAdjustDefaultOn || []).includes(key)
+
+    function Root({ view }) {
+      const [data, setData] = useState(null)
+      const [draft, setDraft] = useState(null)
+      const [error, setError] = useState('')
+      const [toast, setToast] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const dirtyRef = useRef(false)
+      const seenAutoRef = useRef(null)
+
+      const load = useCallback(async () => {
+        try {
+          const r = await post('describe')
+          if (r.ok) {
+            setData(r.value)
+            if (!dirtyRef.current) setDraft(structuredClone(r.value))
+            setError('')
+          } else {
+            setError(r.message || t('加载失败'))
+          }
+        } catch (e) {
+          setError(String(e))
+        }
+      }, [])
+
+      useEffect(() => { void load(); const id = setInterval(() => { void load() }, 15000); return () => clearInterval(id) }, [load])
+
+      // 桌面通知：检测到新的自动整理记录
+      useEffect(() => {
+        if (!data) return
+        const last = data.runtime?.lastAutoDaily
+        if (!last?.at || !data.runtime?.notices?.desktop) return
+        if (seenAutoRef.current === last.at) return
+        seenAutoRef.current = last.at
+        try {
+          if (typeof Notification === 'function' && Notification.permission === 'granted') {
+            new Notification('大肥鱼记忆', { body: `${last.reason}整理已完成，记忆已归档` })
+          }
+        } catch { /* 不支持则静默降级为状态徽标 */ }
+      }, [data])
+
+      const showToast = (msg, kind) => {
+        setToast({ msg, kind })
+        clearTimeout(showToast._t)
+        showToast._t = setTimeout(() => setToast(null), 2600)
+      }
+
+      if (!data || !draft) {
+        return h('div', { className: 'dm-page dm-loading' },
+          h('p', null, error ? `${t('加载失败')}：${error} ` : t('正在加载')),
+          error ? h('button', { className: 'dm-btn', onClick: () => { setError(''); void load() } }, t('重试')) : null)
+      }
+
+      const set = (fn) => { setDraft((prev) => { const next = structuredClone(prev); fn(next); dirtyRef.current = true; return next }) }
+      const setCfg = (key, val) => set((d) => { d.config[key] = val })
+      const setRt = (fn) => set((d) => { fn(d.runtime) })
+      const setParam = (key, val) => set((d) => { d.params = d.params.map((p) => (p.key === key ? { ...p, value: String(val) } : p)) })
+      const paramVal = (key) => (draft.params.find((p) => p.key === key)?.value ?? '')
+
+      const dirty = useMemo(() => {
+        try { return JSON.stringify(draft) !== JSON.stringify(data) } catch { return false }
+      }, [draft, data])
+
+      const discard = () => { setDraft(structuredClone(data)); dirtyRef.current = false; showToast(t('放弃修改')) }
+
+      const save = async () => {
+        if (busy) return
+        // 至少一个触发器
+        const tr = draft.runtime.triggers
+        const on = [tr.keyword.enabled, tr.idle.enabled, tr.scheduled.enabled].filter(Boolean).length
+        if (on === 0) { showToast('⚠️ 三个整理触发器至少必须开启一个，最后一个关不掉', 'err'); return }
+        setBusy(true)
+        const failures = []
+        // 1) 运行时设置（位置/keep/触发器/小提示/aiAdjust/锁）
+        const rtDirty = JSON.stringify(draft.runtime) !== JSON.stringify(data.runtime)
+        if (rtDirty) {
+          const r = await post('mutate', { op: 'set-runtime', value: draft.runtime })
+          if (!r.ok) failures.push(r.message || t('保存失败'))
+        }
+        // 2) 引擎参数
+        const changed = draft.params.filter((p) => {
+          const cur = data.params.find((x) => x.key === p.key)
+          return cur && String(cur.value) !== String(p.value)
+        })
+        for (const p of changed) {
+          const r = await post('mutate', { op: 'set-param', key: p.key, value: p.value })
+          if (!r.ok) failures.push(`${pLabel(p.key)}: ${r.message || ''}`)
+        }
+        // 3) 插件配置（重载）
+        const cfgDiff = {}
+        for (const [k, v] of Object.entries(draft.config)) {
+          if (data.config[k] !== v) cfgDiff[k] = v
+        }
+        let cfgSaved = false
+        if (Object.keys(cfgDiff).length > 0) {
+          const r = await post('mutate', { op: 'set-plugin-config', value: cfgDiff })
+          if (r.ok) cfgSaved = true
+          else failures.push(r.message || t('保存失败'))
+        }
+        setBusy(false)
+        if (failures.length === 0) {
+          dirtyRef.current = false
+          showToast(cfgSaved ? t('已保存插件重载中') : `✓ ${t('已保存')}`)
+          await load()
+        } else {
+          showToast(`✗ ${t('保存失败')}：${failures.join('；')}`, 'err')
+        }
+      }
+
+      const syncNow = async () => {
+        if (busy) return
+        setBusy(true)
+        const r = await post('mutate', { op: 'sync-now' })
+        setBusy(false)
+        if (r.ok) showToast(`✓ ${t('已保存')}：${(r.value?.archives?.length ?? 0) + (r.value?.snapshot ? 1 : 0)} 份文件已写入所有保存位置`)
+        else showToast(`✗ ${r.message || t('保存失败')}`, 'err')
+      }
+
+      const status = draft.status || {}
+
+      return h('div', { className: 'dm-page' },
+        // ---- 状态概览 ----
+        h(Section, { title: t('状态概览'), sub: t('只读由插件实时汇报') },
+          h('div', { className: 'dm-status-grid' },
+            h(StatusChip, { label: t('插件状态'), value: h(Badge, { kind: 'ok' }, `● ${t('运行中')}`) }),
+            h(StatusChip, { label: t('模型环回桥'), value: h(Badge, { kind: draft.config.bridgeRunning ? 'ok' : 'off' }, draft.config.bridgeRunning ? `● 127.0.0.1 ${t('运行中')}` : `● ${t('未在跑')}`) }),
+            h(StatusChip, { label: 'Python', value: h(Badge, { kind: draft.config.pythonOk ? 'ok' : 'off' }, draft.config.pythonOk ? `● ${t('已找到')}` : `● ${t('未找到')}`) }),
+            h(StatusChip, { label: t('记忆库'), value: draft.config.dbPath || '—', mono: true }),
+            h(StatusChip, { label: t('结构节点今日对话'), value: `v${status.schema_version} · ${status.counts?.nodes ?? 0} 节点 · ${status.turns_today ?? 0} 条` }),
+            h(StatusChip, { label: t('上次整理'), value: (() => {
+              const last = draft.runtime.lastAutoDaily
+              const at = last?.at || status.last_daily
+              if (!at) return t('从未整理')
+              return `${at.slice(0, 16).replace('T', ' ')}${last?.reason ? `（${last.reason}）` : ''}`
+            })() }),
+            h(StatusChip, { label: t('触发词来源'), value: draft.runtime.keywordFromFile ? 'sleep-keywords.txt（文件优先）' : '插件配置' }),
+          )),
+        // ---- 常用开关 ----
+        h(Section, { title: t('常用开关'), sub: t('AI不可调') },
+          h(Item, {
+            name: '每轮回忆', keyName: 'turnEnabled', badges: [{ text: `${t('默认')} ${t('开启')}` }],
+            hint: '每轮自动召回记忆注入上下文。关掉 = 她「不回忆」，只记不取。',
+          }, h(Switch, { checked: !!draft.config.turnEnabled, onChange: (v) => setCfg('turnEnabled', v) })),
+          h(Item, {
+            name: '每轮记事', keyName: 'writeEnabled', badges: [{ text: `${t('默认')} ${t('开启')}` }],
+            hint: '每轮自动回写记忆。关掉 = 她「不记事」，只取不记（说「睡觉」仍会整理）。',
+          }, h(Switch, { checked: !!draft.config.writeEnabled, onChange: (v) => setCfg('writeEnabled', v) })),
+          h(Item, {
+            name: '主动开口', keyName: 'proactiveEnabled', badges: [{ text: `${t('默认')} ${t('开启')}` }],
+            hint: '不想她主动找你说话就关掉。',
+          }, h(Switch, { checked: !!draft.config.proactiveEnabled, onChange: (v) => setCfg('proactiveEnabled', v) })),
+          h(Item, {
+            name: '记忆工具', keyName: 'toolEnabled', badges: [{ text: `${t('默认')} ${t('开启')}` }],
+            hint: 'fish / fish_admin 工具。关掉 = AI 完全不能读写记忆系统。',
+          }, h(Switch, { checked: !!draft.config.toolEnabled, onChange: (v) => setCfg('toolEnabled', v) })),
+          h(Item, {
+            name: '模型环回桥', keyName: 'bridgeEnabled', badges: [{ text: `${t('默认')} ${t('开启')}` }],
+            hint: '她的模型跟随 DSH 当前选择。一般不用关。',
+          }, h(Switch, { checked: !!draft.config.bridgeEnabled, onChange: (v) => setCfg('bridgeEnabled', v) })),
+        ),
+        // ---- 整理节奏 ----
+        h(Section, { title: t('整理节奏'), sub: '三个触发器 · 可同时开启 · 必须至少开启一个' },
+          h(TriggerChannel, {
+            title: '① 说触发词整理', extra: h(Badge, { kind: 'brand' }, '既有功能'),
+            desc: '说出「睡觉 / 晚安 / 睡了 / 去睡」任一，本轮聊完自动整理当天的事。',
+            enabled: draft.runtime.triggers.keyword.enabled,
+            onToggle: (v) => setRt((r) => { r.triggers.keyword.enabled = v }),
+            on: (() => { const on = [draft.runtime.triggers.keyword.enabled, draft.runtime.triggers.idle.enabled, draft.runtime.triggers.scheduled.enabled].filter(Boolean).length; return on })() > 0,
+          },
+            h('input', {
+              className: 'dm-input dm-mono', type: 'text', disabled: true,
+              value: draft.runtime.keywordFromFile ? (draft.config.sleepKeywords || '') : (draft.config.sleepKeywords || ''),
+              title: draft.runtime.keywordFromFile ? '当前由 sleep-keywords.txt 文件接管' : '',
+            }),
+            draft.runtime.keywordFromFile ? h(Badge, { kind: 'warn' }, '当前生效：sleep-keywords.txt（文件优先）') : null,
+            h(AiToggle, {
+              checked: draft.runtime.aiAdjust.sleepWords ?? aiDefaultOn('sleepWords', data),
+              onChange: (v) => setRt((r) => { r.aiAdjust.sleepWords = v }),
+            })),
+          h(TriggerChannel, {
+            title: '② 空闲自动整理', extra: h(Badge, { kind: 'brand' }, '新增'),
+            desc: '距最后一次对话 ≥ 阈值且当天有未整理内容时自动整理一次；每天最多一次。重启后按最后对话时间继续计时。',
+            enabled: draft.runtime.triggers.idle.enabled,
+            onToggle: (v) => setRt((r) => { r.triggers.idle.enabled = v }),
+          },
+            `${t('空闲阈值')}`, h('input', {
+              className: 'dm-input', type: 'number', min: 30, step: 30,
+              value: draft.runtime.triggers.idle.minutes,
+              onChange: (e) => setRt((r) => { r.triggers.idle.minutes = Number(e.target.value) || 240 }),
+            }), t('分钟'),
+            h('label', { className: 'dm-check' }, h('input', {
+              type: 'checkbox', checked: !!draft.runtime.triggers.idle.onlyPending,
+              onChange: (e) => setRt((r) => { r.triggers.idle.onlyPending = e.target.checked }),
+            }), '仅当有未整理内容'),
+            h('label', { className: 'dm-check' }, h('input', {
+              type: 'checkbox', checked: !!draft.runtime.triggers.idle.maxOncePerDay,
+              onChange: (e) => setRt((r) => { r.triggers.idle.maxOncePerDay = e.target.checked }),
+            }), '每天最多一次'),
+            h(AiToggle, {
+              checked: draft.runtime.aiAdjust.idle === true,
+              onChange: (v) => setRt((r) => { r.aiAdjust.idle = v }),
+            })),
+          h(TriggerChannel, {
+            title: '③ 定时整理', extra: h(Badge, { kind: 'brand' }, '新增'),
+            desc: '每天在指定时间整理一次；错过（DSH 未运行/睡眠）→ 下次启动补跑一次。每个任务单独启用、单独锁定。',
+            enabled: draft.runtime.triggers.scheduled.enabled,
+            onToggle: (v) => setRt((r) => { r.triggers.scheduled.enabled = v }),
+          },
+            h(AiToggle, {
+              checked: draft.runtime.aiAdjust.schedule === true,
+              onChange: (v) => setRt((r) => { r.aiAdjust.schedule = v }),
+            }),
+            draft.runtime.triggers.scheduled.tasks.map((task, i) => h(SubRow, {
+              label: `${t('任务')} ${i + 1}`,
+              locked: !!draft.runtime.locks[`schedule.${i}`],
+              onLock: (v) => setRt((r) => { if (v) r.locks[`schedule.${i}`] = true; else delete r.locks[`schedule.${i}`] }),
+            },
+              h('input', {
+                className: 'dm-input', type: 'time', value: task.time,
+                onChange: (e) => setRt((r) => { r.triggers.scheduled.tasks[i].time = e.target.value }),
+              }),
+              h(Switch, {
+                checked: task.enabled,
+                onChange: (v) => setRt((r) => { r.triggers.scheduled.tasks[i].enabled = v }),
+                title: t('启用'),
+              }),
+              h('button', {
+                className: 'dm-btn', type: 'button',
+                onClick: () => setRt((r) => { r.triggers.scheduled.tasks = r.triggers.scheduled.tasks.filter((_, j) => j !== i) }),
+              }, t('删除')),
+            )),
+            h('button', {
+              className: 'dm-btn', type: 'button',
+              onClick: () => setRt((r) => { r.triggers.scheduled.tasks.push({ time: '23:30', enabled: true }) }),
+            }, `＋ ${t('添加任务')}`),
+            h('div', { className: 'dm-hint warn' }, '补跑：错过定时后，下次启动自动补一次'),
+            draft.runtime.triggers.scheduled.catchUp === false ? null : null),
+          h('div', { className: 'dm-rule' }, '⚠️ 三个整理触发器至少必须开启一个'),
+          h('div', { className: 'dm-hint dm-hint-bold' }, '📣 整理完成后的小提示（默认全开 · 可各自关闭）'),
+          h('div', { className: 'dm-notices' },
+            h('label', { className: 'dm-check' }, h('input', {
+              type: 'checkbox', checked: !!draft.runtime.notices.chat,
+              onChange: (e) => setRt((r) => { r.notices.chat = e.target.checked }),
+            }), '① 会话轻提示（下一轮自然带一句「今天的事整理好啦」）'),
+            h('label', { className: 'dm-check' }, h('input', {
+              type: 'checkbox', checked: !!draft.runtime.notices.badge,
+              onChange: (e) => setRt((r) => { r.notices.badge = e.target.checked }),
+            }), '② 插件页状态徽标（上次整理时间 + 触发原因）'),
+            h('label', { className: 'dm-check' }, h('input', {
+              type: 'checkbox', checked: !!draft.runtime.notices.desktop,
+              onChange: async (e) => {
+                const v = e.target.checked
+                if (v && typeof Notification === 'function' && Notification.permission === 'default') {
+                  try { await Notification.requestPermission() } catch { /* 忽略 */ }
+                }
+                setRt((r) => { r.notices.desktop = v })
+              },
+            }), '③ 桌面通知 ', h(Badge, { kind: 'warn' }, '依赖浏览器通知，不可用则降级为②')),
+        ),
+        // ---- 存储与备份 ----
+        h(Section, { title: t('存储与备份'), sub: '管理工具只允许改：保存位置（含副本）+ 保留份数（≥10）' },
+          h(Item, {
+            name: '保存位置', keyName: 'saveLocations', badges: [{ text: `${t('默认')} 数据目录\\backups`, kind: 'brand' }],
+            hint: '快照和归档的主保存位置；可以再添加多个副本位置——每个启用的位置都各存一份（支持跨盘），各自按「归档保留份数」轮转。',
+          },
+            draft.runtime.saveLocations.map((loc, i) => h(SubRow, {
+              label: i === 0 ? '主位置' : `副本 ${i}`,
+              onLock: undefined,
+            },
+              h('input', {
+                className: 'dm-input dm-mono', type: 'text', value: loc.path,
+                onChange: (e) => setRt((r) => { r.saveLocations[i].path = e.target.value }),
+              }),
+              h(Switch, {
+                checked: loc.enabled, title: t('启用'),
+                onChange: (v) => setRt((r) => { r.saveLocations[i].enabled = v }),
+              }),
+              i === 0 ? null : h('button', {
+                className: 'dm-btn', type: 'button',
+                onClick: () => setRt((r) => { r.saveLocations = r.saveLocations.filter((_, j) => j !== i) }),
+              }, t('删除')),
+            )),
+            h('button', {
+              className: 'dm-btn', type: 'button',
+              onClick: () => setRt((r) => { r.saveLocations.push({ path: '', enabled: true }) }),
+            }, `＋ ${t('添加副本位置')}`),
+            h('button', { className: 'dm-btn dm-primary', type: 'button', onClick: () => void syncNow(), disabled: busy }, `⚡ ${t('立即导出同步')}`),
+            h('div', { className: 'dm-hint' }, '把当前记忆库和最新快照立刻各写一份到所有启用的位置；日常整理也会自动写入。')),
+          h(Item, {
+            name: '归档保留份数', keyName: 'archiveKeep',
+            badges: [{ text: `${t('默认')} 40`, kind: 'brand' }, { text: `${t('范围')} 10~500 · 下限 10`, kind: 'warn' }],
+            hint: '每个保存位置各自的归档 zip 超过这个份数就删最旧的。最低保留 10 份，不能再少。',
+          },
+            h('input', {
+              className: 'dm-input', type: 'number', min: 10, max: 500,
+              value: draft.runtime.archiveKeep,
+              onChange: (e) => setRt((r) => { r.archiveKeep = Number(e.target.value) || 40 }),
+            })),
+          h(Item, {
+            name: pLabel('backup_keep_days'), keyName: 'backup_keep_days',
+            badges: [{ text: `${t('默认')} 7 ${t('天')}` }, { text: `${t('范围')} 1~365` }],
+            hint: pHint('backup_keep_days'),
+          },
+            h('input', {
+              className: 'dm-input', type: 'number', min: 1, max: 365,
+              value: paramVal('backup_keep_days'),
+              onChange: (e) => setParam('backup_keep_days', e.target.value),
+            })),
+          h(Item, {
+            name: '记忆库位置', keyName: 'dbPath', badges: [{ text: `${t('默认')} ~\\.dsh\\dafeiyu\\mem.db` }, { text: '改路径不会自动搬库', kind: 'warn' }],
+            hint: '想放到同步盘可以改；改完旧库留在原地，要自己搬。',
+          },
+            h('input', {
+              className: 'dm-input dm-mono', type: 'text', value: draft.config.dbPath || '',
+              onChange: (e) => setCfg('dbPath', e.target.value),
+            })),
+          h('div', { className: 'dm-danger' },
+            h('b', null, '破坏性操作不在这里。'),
+            '本页（以及管理工具 fish_admin）无论人还是 AI，都只允许改「保存位置（含副本）」和「归档保留份数（≥10）」。导入、遗忘、覆盖恢复请自己去文件里做：',
+            h('br'), '· 记忆文件位置：', h('code', null, draft.config.dbPath || 'C:\\Users\\<你>\\.dsh\\dafeiyu\\mem.db'), '（以及各保存位置下的快照与归档）',
+            h('br'), '· 导入：命令行执行 ', h('code', null, 'python -m memagent import 文件.json --mode merge'),
+            '（merge 只增不删；', h('b', { className: 'dm-red' }, 'replace 会清空 17 张表且不可逆'), '，务必先看备份）。',
+            h('br'), '· 换电脑：整个 dafeiyu 文件夹拷过去即可。',
+            h('br'), '能看懂路径、会自己动电脑的用户按上面做就行，工具不会替你动手。'),
+        ),
+        // ---- 主动开口 ----
+        h(Section, { title: t('主动开口'), sub: '决定她多久能主动找你说话一次' },
+          h(Item, {
+            name: '开口检查频率', keyName: 'pulseEveryMs', badges: [{ text: `${t('默认')} 30 ${t('分钟')}` }, { text: '插件配置', kind: 'brand' }],
+            hint: '只是「检查」频率，真正决定多久说一次的是下面几项。',
+          },
+            h('input', {
+              className: 'dm-input', type: 'number', min: 60000, step: 60000, value: draft.config.pulseEveryMs,
+              onChange: (e) => setCfg('pulseEveryMs', Number(e.target.value) || 1800000),
+            }),
+            draft.runtime.pulseEffectiveMs !== draft.runtime.pulseSavedMs
+              ? h(Badge, { kind: 'warn' }, `${t('当前生效值')} ${Math.round(draft.runtime.pulseEffectiveMs / 60000)} ${t('分钟')}（AI 改的内存值，重启回落）`)
+              : null,
+            h(Badge, null, `${t('保存值')} ${Math.round(draft.runtime.pulseSavedMs / 60000)} ${t('分钟')}`),
+            h(AiToggle, {
+              checked: draft.runtime.aiAdjust.pulseEveryMs ?? aiDefaultOn('pulseEveryMs', data),
+              onChange: (v) => setRt((r) => { r.aiAdjust.pulseEveryMs = v }),
+            })),
+          ...GROUPS.proactive.map((key) => ParamRow({ key, data, draft, setParam, setRt, time: TIME_KEYS.has(key) })),
+        ),
+        // ---- 记忆检索调优 ----
+        h(Section, { title: t('记忆检索调优'), sub: '每项都说明含义与调参影响 · 子值可分别锁定' },
+          ...GROUPS.recall.map((key) => ParamRow({ key, data, draft, setParam, setRt, slots: key === 'recall_turn_slots' })),
+          h('div', { className: 'dm-danger' },
+            h('b', null, '实现前必须先做：'), '把 7 个检索参数注册进参数表（含范围校验）——已在 0.1.2 完成；范围无效的值保存时会被拒绝。'),
+        ),
+        // ---- 记忆机制参数（折叠） ----
+        h(Section, { title: t('记忆机制参数'), sub: '进阶 · 每项 AI 开关默认关', collapsed: true },
+          ...GROUPS.mechanics.map((key) => ParamRow({ key, data, draft, setParam, setRt })),
+        ),
+        // ---- 模型端点（折叠） ----
+        h(Section, { title: t('模型端点'), sub: '高级 · 多数人不用填', collapsed: true },
+          h(Item, { name: '后端 / 地址', keyName: 'llmBackend / llmBaseUrl', badges: [{ text: '默认 空 = 走环回桥' }], hint: '留空时她的模型自动跟随 DSH 当前选择。' },
+            h('input', { className: 'dm-input', type: 'text', placeholder: '空', value: draft.config.llmBackend || '', onChange: (e) => setCfg('llmBackend', e.target.value) }),
+            h('input', { className: 'dm-input', type: 'text', placeholder: '空', value: draft.config.llmBaseUrl || '', onChange: (e) => setCfg('llmBaseUrl', e.target.value) })),
+          h(Item, { name: '接口密钥', keyName: 'llmApiKey', badges: [{ text: '默认 空' }], hint: '显式端点才需要。掩码显示。' },
+            h('input', { className: 'dm-input', type: 'password', value: draft.config.llmApiKey === '****' ? '' : (draft.config.llmApiKey || ''), placeholder: draft.config.llmApiKey === '****' ? '****（已设置）' : '空', onChange: (e) => setCfg('llmApiKey', e.target.value) })),
+          h(Item, { name: '便宜模型 / 强模型', keyName: 'llmCheapModel / llmStrongModel', badges: [{ text: '默认 空' }], hint: '便宜模型（筛选/抽取/内省）与强模型（叙事修订/冲突判定）。' },
+            h('input', { className: 'dm-input', type: 'text', placeholder: '空', value: draft.config.llmCheapModel || '', onChange: (e) => setCfg('llmCheapModel', e.target.value) }),
+            h('input', { className: 'dm-input', type: 'text', placeholder: '空', value: draft.config.llmStrongModel || '', onChange: (e) => setCfg('llmStrongModel', e.target.value) })),
+          h(Item, { name: '桥单次上限', keyName: 'bridgeMaxTokens', badges: [{ text: '默认 8192' }], hint: '环回桥单次生成上限，最小 256。' },
+            h('input', { className: 'dm-input', type: 'number', min: 256, value: draft.config.bridgeMaxTokens, onChange: (e) => setCfg('bridgeMaxTokens', Number(e.target.value) || 8192) })),
+        ),
+        // ---- 运行环境（折叠） ----
+        h(Section, { title: t('运行环境'), sub: '高级', collapsed: true },
+          h(Item, { name: 'Python 路径', keyName: 'pythonPath', badges: [{ text: '默认 python' }], hint: 'Python 不在 PATH 里时填完整路径。' },
+            h('input', { className: 'dm-input dm-mono', type: 'text', value: draft.config.pythonPath || '', onChange: (e) => setCfg('pythonPath', e.target.value) })),
+          h(Item, { name: '工作目录', keyName: 'cwd', badges: [{ text: '默认 自动' }], hint: '基本不用动。' },
+            h('input', { className: 'dm-input dm-mono', type: 'text', placeholder: '自动', value: draft.config.cwd || '', onChange: (e) => setCfg('cwd', e.target.value) })),
+          h(Item, { name: '单次超时', keyName: 'timeoutMs', badges: [{ text: '默认 30 秒' }], hint: '单次子进程超时，Python 启动特别慢的机器可调大。' },
+            h('input', { className: 'dm-input', type: 'number', min: 5000, value: draft.config.timeoutMs, onChange: (e) => setCfg('timeoutMs', Number(e.target.value) || 30000) })),
+        ),
+        // ---- 全部引擎参数 ----
+        h(Section, { title: t('全部引擎参数'), sub: `${draft.params.length} ${t('项')} · 可搜索`, collapsed: true },
+          h(ParamsTable, { data: draft, t, pLabel, pHint })),
+        // ---- 帮助说明 ----
+        h(Section, { title: t('帮助说明'), sub: '替代整篇 README' },
+          h('div', { className: 'dm-help' },
+            h('ol', null,
+              h('li', null, h('b', null, '记忆在哪：'), '全部在你本机的 ', h('code', null, '%USERPROFILE%\\.dsh\\dafeiyu\\'), '，不联网、不传云。'),
+              h('li', null, h('b', null, '怎么触发整理：'), '说「睡觉」任一触发词；或等空闲 / 定时自动整理。整理完会给你一个小提示。'),
+              h('li', null, h('b', null, '改坏了怎么回退：'), '每个被改过的参数都有历史，可一键回滚 / 恢复默认；备份在各保存位置，保留份数内都可找回。')))),
+        // ---- 底部操作条 ----
+        h('div', { className: 'dm-actionbar' },
+          h('button', { className: 'dm-btn', type: 'button', onClick: discard, disabled: !dirty || busy }, t('放弃修改')),
+          h('button', { className: 'dm-btn dm-primary', type: 'button', onClick: () => void save(), disabled: busy }, t('保存')),
+          h('span', { className: 'dm-dirty' }, dirty ? t('有未保存的修改') : '')),
+        h(Toast, { msg: toast?.msg, kind: toast?.kind }))
+    }
+
+    function StatusChip({ label, value, mono }) {
+      return h('div', { className: 'dm-status' },
+        h('div', { className: 'dm-k' }, label),
+        h('div', { className: `dm-v${mono ? ' dm-mono' : ''}` }, value))
+    }
+
+    function TriggerChannel({ title, extra, desc, enabled, onToggle, children }) {
+      return h('div', { className: `dm-channel${enabled ? '' : ' off'}` },
+        h('div', { className: 'dm-c-main' },
+          h('div', { className: 'dm-c-title' }, title, h(Badge, null, `默认 ${enabled ? '开' : '关'}`), extra),
+          h('div', { className: 'dm-c-desc' }, desc),
+          h('div', { className: 'dm-controls' }, children)),
+        h('div', { className: 'dm-c-side' },
+          h(Switch, { checked: enabled, onChange: onToggle, title: '启用' })))
+    }
+
+    function ParamRow({ key, data, draft, setParam, setRt, time, slots }) {
+      const val = draft.params.find((p) => p.key === key)?.value ?? ''
+      const range = RANGES[key]
+      const ai = isAiParam(key, data)
+      const locked = !!draft.runtime.locks[key]
+      const subLocked = (slot) => !!draft.runtime.locks[`${key}.${slot}`]
+      const aiChecked = draft.runtime.aiAdjust[key] === true
+        || (draft.runtime.aiAdjust[key] === undefined && aiDefaultOn(key, data))
+      let control = null
+      if (key === 'recall_turn_slots') {
+        let obj
+        try { obj = JSON.parse(val) } catch { obj = { low: 1, med: 2, high: 3, default: 2 } }
+        const setSlot = (slot, v) => {
+          const next = { ...obj, [slot]: Number(v) || 0 }
+          setParam(key, JSON.stringify(next))
+        }
+        control = h('div', { className: 'dm-substack' },
+          h(AiToggle, { checked: aiChecked, onChange: (v) => setRt((r) => { r.aiAdjust[key] = v }) }),
+          ['low', 'med', 'high', 'default'].map((slot) => {
+            const names = { low: '低广度', med: '中广度', high: '高广度', default: '默认' }
+            return h(SubRow, {
+              label: names[slot], locked: subLocked(slot),
+              onLock: (v) => setRt((r) => { if (v) r.locks[`${key}.${slot}`] = true; else delete r.locks[`${key}.${slot}`] }),
+            },
+              h('input', {
+                className: 'dm-input', type: 'number', min: 0, max: 10,
+                value: obj[slot] ?? 0,
+                onChange: (e) => setSlot(slot, e.target.value),
+              }))
+          }))
+      } else if (ai) {
+        control = h(React.Fragment, null,
+          time
+            ? h('input', {
+              className: 'dm-input', type: 'time', value: val,
+              onChange: (e) => setParam(key, e.target.value),
+            })
+            : h('input', {
+              className: 'dm-input', type: range ? 'number' : 'text',
+              min: range ? range[0] : undefined, max: range ? range[1] : undefined, step: range ? range[2] : undefined,
+              value: val,
+              onChange: (e) => setParam(key, e.target.value),
+            }),
+          h(AiToggle, { checked: aiChecked, onChange: (v) => setRt((r) => { r.aiAdjust[key] = v }) }),
+          locked ? h(Badge, { kind: 'warn' }, '已锁定') : null)
+      } else {
+        control = h('input', {
+          className: 'dm-input', type: range ? 'number' : 'text', disabled: key === 'seed' || key === 'modulate_map',
+          min: range ? range[0] : undefined, max: range ? range[1] : undefined, step: range ? range[2] : undefined,
+          value: val,
+          onChange: (e) => setParam(key, e.target.value),
+        })
+      }
+      return h(Item, {
+        name: pLabel(key), keyName: key,
+        badges: [
+          { text: `${t('默认')} ${draft.params.find((p) => p.key === key)?.default ?? ''}` },
+          ...(range ? [{ text: `${t('范围')} ${range[0]}~${range[1]}` }] : []),
+          ...(!ai && !['seed', 'modulate_map'].includes(key) ? [{ text: 'AI 不可调' }] : []),
+          ...(['seed', 'modulate_map'].includes(key) ? [{ text: '人格 · AI 不可调', kind: 'warn' }] : []),
+        ],
+        hint: pHint(key),
+        warn: !ai && ai !== false ? false : undefined,
+      }, control)
+    }
+
+    function ParamsTable({ data, t, pLabel, pHint }) {
+      const [q, setQ] = useState('')
+      const rows = data.params.filter((p) => !q || p.key.includes(q) || (pLabel(p.key) || '').includes(q) || (p.desc || '').includes(q))
+      return h('div', null,
+        h('div', { className: 'dm-search' },
+          h('input', { className: 'dm-input', type: 'text', placeholder: t('搜索参数名说明'), value: q, onChange: (e) => setQ(e.target.value) }),
+          h(Badge, null, `${rows.length} / ${data.params.length}`)),
+        h('div', { className: 'dm-tblwrap' },
+          h('table', { className: 'dm-table' },
+            h('thead', null, h('tr', null,
+              h('th', null, '参数名'), h('th', null, '中文名'), h('th', null, t('当前值')),
+              h('th', null, t('默认值')), h('th', null, t('说明')))),
+            h('tbody', null, rows.map((p) => h('tr', { key: p.key },
+              h('td', { className: 'dm-mono' }, p.key),
+              h('td', null, pLabel(p.key)),
+              h('td', { className: 'dm-mono' }, p.value),
+              h('td', { className: 'dm-mono' }, p.default),
+              h('td', null, p.desc || pHint(p.key) || '')))))))
+    }
+
+    // ---- 样式（只引用 --dsw-alias-* token，控件全部自绘）----
+    const CSS = `
+.dm-page{max-width:860px;margin:0 auto;padding:12px 16px 64px;font-size:14px;line-height:1.6}
+.dm-page.dm-loading{padding:32px;text-align:center;color:var(--dsw-alias-label-secondary)}
+.dm-card{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;margin-top:12px;overflow:hidden}
+.dm-card-head{display:flex;align-items:center;gap:10px;padding:12px 16px;cursor:pointer;user-select:none}
+.dm-title{font-weight:600;font-size:14.5px}
+.dm-sub{color:var(--dsw-alias-label-secondary);font-size:12px}
+.dm-chev{margin-left:auto;color:var(--dsw-alias-label-secondary)}
+.dm-card-body{padding:2px 16px 14px;border-top:1px solid var(--dsw-alias-border-l1)}
+.dm-status-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px;padding-top:12px}
+.dm-status{background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);border-radius:10px;padding:8px 12px}
+.dm-k{font-size:11.5px;color:var(--dsw-alias-label-secondary)}
+.dm-v{font-size:13px;margin-top:2px;word-break:break-all;font-variant-numeric:tabular-nums}
+.dm-item{padding:11px 0;border-bottom:1px solid var(--dsw-alias-border-l1)}
+.dm-item:last-child{border-bottom:none}
+.dm-row1{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dm-name{font-weight:550;font-size:13.5px}
+.dm-key{font-size:11.5px;color:var(--dsw-alias-state-idle-primary);font-family:ui-monospace,Consolas,monospace}
+.dm-hint{color:var(--dsw-alias-label-secondary);font-size:12.5px;margin-top:2px}
+.dm-hint.warn{color:var(--dsw-alias-state-warn-primary)}
+.dm-hint-bold{font-weight:600;margin-top:14px}
+.dm-controls{display:flex;align-items:center;gap:10px;margin-top:8px;flex-wrap:wrap}
+.dm-badge{font-size:11.5px;padding:1px 8px;border-radius:999px;font-weight:500;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);border:1px solid var(--dsw-alias-border-l1);white-space:nowrap}
+.dm-badge.ok{color:var(--dsw-alias-state-success-primary)}
+.dm-badge.off{color:var(--dsw-alias-state-error-primary)}
+.dm-badge.warn{color:var(--dsw-alias-state-warn-primary)}
+.dm-badge.brand{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);color:var(--dsw-alias-brand-primary);border-color:transparent}
+.dm-input{background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary);border-radius:8px;padding:6px 10px;font-size:13px;min-width:120px;outline:none}
+.dm-input:focus{border-color:var(--dsw-alias-brand-primary)}
+.dm-input:disabled{opacity:.45}
+.dm-mono{font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
+.dm-switch{position:relative;display:inline-block;width:38px;height:22px;flex:0 0 auto}
+.dm-switch input{opacity:0;width:0;height:0}
+.dm-slider{position:absolute;inset:0;border-radius:999px;cursor:pointer;background:var(--dsw-alias-border-l2);transition:.18s}
+.dm-slider::before{content:"";position:absolute;width:16px;height:16px;border-radius:50%;left:3px;top:3px;background:#fff;transition:.18s}
+.dm-switch input:checked+.dm-slider{background:var(--dsw-alias-brand-primary)}
+.dm-switch input:checked+.dm-slider::before{transform:translateX(16px)}
+.dm-lock{background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;width:30px;height:30px;cursor:pointer;font-size:14px;color:var(--dsw-alias-label-secondary);flex:0 0 auto}
+.dm-lock.locked{color:var(--dsw-alias-state-warn-primary);border-color:var(--dsw-alias-state-warn-primary);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 10%,transparent)}
+.dm-ai{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dsw-alias-label-secondary)}
+.dm-ai-badge{font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2)}
+.dm-subrow{display:flex;align-items:center;gap:10px;padding:8px 10px;margin-top:8px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);border-radius:9px;flex-wrap:wrap}
+.dm-subrow.locked{border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 6%,transparent)}
+.dm-sub-name{font-size:12.5px;color:var(--dsw-alias-label-secondary);min-width:56px}
+.dm-substack{display:flex;flex-direction:column;align-items:flex-start;gap:0}
+.dm-channel{display:flex;gap:12px;align-items:flex-start;padding:12px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;margin-top:10px;background:var(--dsw-alias-bg-layer-1)}
+.dm-channel.off{opacity:.62}
+.dm-c-main{flex:1;min-width:0}
+.dm-c-title{font-weight:600;font-size:13.5px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.dm-c-desc{font-size:12.5px;color:var(--dsw-alias-label-secondary);margin-top:3px}
+.dm-c-side{display:flex;flex-direction:column;gap:8px}
+.dm-rule{margin-top:10px;padding:9px 12px;border-radius:8px;font-size:12.5px;color:var(--dsw-alias-state-warn-primary);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 8%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-state-warn-primary) 30%,transparent)}
+.dm-notices{display:flex;flex-wrap:wrap;gap:14px;margin-top:8px}
+.dm-check{display:flex;gap:6px;align-items:center;font-size:13px;cursor:pointer}
+.dm-danger{border:1px solid color-mix(in srgb,var(--dsw-alias-state-warn-primary) 40%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 7%,transparent);border-radius:10px;padding:12px 14px;font-size:12.5px;margin-top:10px}
+.dm-danger b{color:var(--dsw-alias-state-warn-primary)}
+.dm-danger code,.dm-help code{font-family:ui-monospace,Consolas,monospace;font-size:12px;background:var(--dsw-alias-bg-layer-2);padding:1px 5px;border-radius:5px}
+.dm-red{color:var(--dsw-alias-state-error-primary)!important}
+.dm-help{background:var(--dsw-alias-bg-layer-2);border-radius:10px;padding:12px 14px;font-size:13px;margin-top:10px}
+.dm-help ol{padding-left:18px}
+.dm-search{display:flex;gap:8px;align-items:center;margin:10px 0}
+.dm-search .dm-input{flex:1}
+.dm-tblwrap{max-height:420px;overflow:auto;border:1px solid var(--dsw-alias-border-l1);border-radius:10px}
+.dm-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.dm-table th,.dm-table td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--dsw-alias-border-l1);vertical-align:top}
+.dm-table th{color:var(--dsw-alias-label-secondary);font-weight:550;font-size:12px;position:sticky;top:0;background:var(--dsw-alias-bg-layer-1)}
+.dm-actionbar{position:sticky;bottom:0;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;padding:12px 16px;display:flex;gap:10px;align-items:center;margin-top:14px;box-shadow:0 -6px 18px color-mix(in srgb,var(--dsw-alias-bg-base) 40%,transparent);z-index:5}
+.dm-btn{border-radius:8px;padding:6px 16px;font-size:13px;cursor:pointer;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
+.dm-btn:disabled{opacity:.45;cursor:not-allowed}
+.dm-btn.dm-primary{background:var(--dsw-alias-brand-primary);color:#fff;border-color:transparent}
+.dm-dirty{font-size:12px;color:var(--dsw-alias-label-secondary);margin-left:auto}
+.dm-toast{position:fixed;left:50%;bottom:88px;transform:translateX(-50%);background:var(--dsw-alias-bg-overlay);color:#fff;padding:9px 18px;border-radius:10px;font-size:13px;z-index:60;max-width:80vw}
+.dm-toast.err{background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 85%,transparent)}
+.dm-dot{display:none}
+@media (max-width:640px){.dm-channel{flex-direction:column}.dm-controls{flex-direction:column;align-items:flex-start}}
+`.trim()
+    const CSS_ID = 'dsh-memagent-ui-css'
+
+    function mountCss() {
+      if (document.getElementById(CSS_ID)) return () => {}
+      const tag = document.createElement('style')
+      tag.id = CSS_ID
+      tag.textContent = CSS
+      document.head.appendChild(tag)
+      return () => { tag.remove() }
+    }
+
+    function Summary() {
+      return h('div', { className: 'dm-page' }, h('div', { className: 'dm-status' },
+        h('div', { className: 'dm-k' }, '大肥鱼记忆'),
+        h('div', { className: 'dm-v' }, '打开「大肥鱼记忆」详情页可查看与修改全部设置。')))
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        ctx.effect(mountCss, 'dsh-memagent: ui css')
+        ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+          name: 'plugins.bundle.config',
+          key: 'dsh-memagent',
+        }, (slotProps) => (slotProps && slotProps.view === 'summary'
+          ? h(Summary)
+          : h(Root, { view: 'page' }))))
+        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+          name: 'plugins.row.config',
+          key: 'dsh-memagent#dafeiyu',
+        }, (slotProps) => (slotProps && slotProps.view === 'summary'
+          ? h(Summary)
+          : h(Root, { view: 'page' }))))
+      },
+    }
+  },
+})

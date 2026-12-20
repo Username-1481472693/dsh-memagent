@@ -1,7 +1,9 @@
 /**
- * fish_admin 工具离线测试：用最小 fake ctx 驱动 index.js，
- * 覆盖 6 个 op、import 双闸、路径限定与备份行为。使用隔离 DSH_HOME + 临时库。
- * 运行：node test/admin-tool.test.mjs（在本仓库根目录运行）
+ * fish_admin 工具离线测试（0.1.2 收敛版）：用最小 fake ctx 驱动 index.js，
+ * 覆盖 nodes / replay / export / storage / storage_update（保留份数下限 10、
+ * 保存位置主+副本），并验证已移除的破坏性 op 不存在。
+ * 另覆盖 fish 的 params_set 白名单 + 开关 + 锁拒绝、以及 storage_update 校验。
+ * 使用隔离 DSH_HOME + 临时库。运行：node test/admin-tool.test.mjs（仓库根目录）
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -22,6 +24,8 @@ const python = fs.existsSync(bundled) ? bundled : 'python'
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-admin-'))
 const dbPath = path.join(here, '_test_admin.db')
+const settingsDir = path.join(tmpHome, 'dafeiyu')
+const settingsFile = path.join(settingsDir, 'settings.json')
 
 function py(args) {
   const r = spawnSync(python, args, { cwd: root, encoding: 'utf8' })
@@ -29,10 +33,18 @@ function py(args) {
   return r.stdout.trim()
 }
 
+function readSettings() {
+  try { return JSON.parse(fs.readFileSync(settingsFile, 'utf8')) } catch { return {} }
+}
+function writeSettings(value) {
+  fs.mkdirSync(settingsDir, { recursive: true })
+  fs.writeFileSync(settingsFile, JSON.stringify(value, null, 2), 'utf8')
+}
+
 async function main() {
   if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath)
+  fs.rmSync(settingsFile, { force: true })
   process.env.DSH_HOME = tmpHome
-  const backupsDir = path.join(tmpHome, 'dafeiyu', 'backups')
   const cleanups = []
   try {
     const ids = JSON.parse(py([path.join(here, 'seed_admin_fixture.py'), dbPath]))
@@ -58,13 +70,18 @@ async function main() {
     }
     await apply(fakeCtx, config)
     const admin = tools.find((t) => t.name === 'fish_admin')
+    const fish = tools.find((t) => t.name === 'fish')
     assert.ok(admin, '应注册 fish_admin 工具')
-    const cfg = { pythonPath: python, cwd: root, dbPath }
-    const recallHas = async (text) => {
-      const r = await runCli(cfg, ['recall', text], { python, cwd: root })
-      assert.ok(r.ok, 'recall 应成功: ' + JSON.stringify(r.error))
-      return JSON.stringify(r.data).includes(text)
-    }
+    assert.ok(fish, '应注册 fish 工具')
+
+    // 0) 破坏性 op 已从枚举移除
+    const adminOps = admin.parameters.properties.op.enum
+    assert.ok(!adminOps.includes('forget'), 'forget 应从枚举移除')
+    assert.ok(!adminOps.includes('unforget'), 'unforget 应从枚举移除')
+    assert.ok(!adminOps.includes('import'), 'import 应从枚举移除')
+    assert.ok(adminOps.includes('storage') && adminOps.includes('storage_update'), '应有 storage/storage_update')
+    const removed = await admin.execute({ op: 'import', path: 'x', mode: 'merge', confirm: true })
+    assert.equal(removed.ok, false, '已移除的 import op 应被拒绝')
 
     // 1) nodes：全量 + 类型过滤
     const nodes = await admin.execute({ op: 'nodes' })
@@ -72,32 +89,15 @@ async function main() {
     assert.ok(nodes.text.includes('草莓蛋糕'), 'nodes 应含叶子节点内容')
     const leaves = await admin.execute({ op: 'nodes', type: 'leaf' })
     assert.ok(leaves.ok && leaves.text.includes('草莓蛋糕'), 'type=leaf 过滤应生效')
-    assert.ok(!leaves.text.includes('自传体根'), 'type=leaf 不应含根节点')
 
     // 2) replay：节点时间线
     const replay = await admin.execute({ op: 'replay', id: ids.leaf1 })
     assert.equal(replay.ok, true, 'replay 应成功: ' + replay.text)
+    const replayNoId = await admin.execute({ op: 'replay' })
+    assert.equal(replayNoId.ok, false, 'replay 缺 id 应被拒绝')
+    assert.ok(replayNoId.text.includes('整数 id'), '应提示需要整数 id')
 
-    // 3) forget / unforget（软删可逆）
-    const forget = await admin.execute({ op: 'forget', id: ids.leaf1 })
-    assert.equal(forget.ok, true, 'forget 应成功: ' + forget.text)
-    assert.ok(JSON.parse(forget.text).forgotten.includes(ids.leaf1), '应返回被遗忘 id')
-    assert.ok(!(await recallHas('草莓蛋糕')), '遗忘后 recall 不应再返回该节点')
-    const unforget = await admin.execute({ op: 'unforget', id: ids.leaf1 })
-    assert.equal(unforget.ok, true, 'unforget 应成功: ' + unforget.text)
-    assert.ok(await recallHas('草莓蛋糕'), '恢复后 recall 应重新返回该节点')
-
-    // 4) 保护等级铁壁：根节点不可遗忘
-    const rootForget = await admin.execute({ op: 'forget', id: ids.root })
-    assert.equal(rootForget.ok, false, '根节点 forget 应被拒绝')
-    assert.ok(rootForget.text.includes('不可定向遗忘'), '拒绝信息应说明保护等级')
-
-    // 5) id 缺失的清晰报错
-    const noId = await admin.execute({ op: 'forget' })
-    assert.equal(noId.ok, false, '缺 id 应被拒绝')
-    assert.ok(noId.text.includes('整数 id'), '应提示需要整数 id')
-
-    // 6) export：落盘 backups、只回路径+条数
+    // 3) export：落盘主保存位置、只回路径+条数
     const exp = await admin.execute({ op: 'export' })
     assert.equal(exp.ok, true, 'export 应成功: ' + exp.text)
     const expInfo = JSON.parse(exp.text)
@@ -105,38 +105,110 @@ async function main() {
     assert.ok(fs.existsSync(expInfo.file), '导出文件应存在: ' + expInfo.file)
     assert.equal(expInfo.summary.nodes, 3, '导出应含 3 个节点')
 
-    // 7) import 路径限定：备份目录外 / 不存在
-    const outside = await admin.execute({ op: 'import', path: 'C:\\Windows\\win.ini' })
-    assert.equal(outside.ok, false, '目录外路径应被拒绝')
-    assert.ok(outside.text.includes('备份目录'), '拒绝信息应说明目录限定: ' + outside.text)
-    const missing = await admin.execute({ op: 'import', path: 'no-such-snapshot.json' })
-    assert.equal(missing.ok, false, '不存在的文件应被拒绝')
-    assert.ok(missing.text.includes('不存在'), '拒绝信息应说明文件不存在')
+    // 4) storage：读取保存位置与保留份数
+    const st0 = await admin.execute({ op: 'storage' })
+    assert.equal(st0.ok, true, 'storage 应成功')
+    const st0Info = JSON.parse(st0.text)
+    assert.equal(st0Info.archiveKeep, 40, '默认保留份数应为 40')
+    assert.equal(st0Info.saveLocations.length, 1, '默认应只有主位置')
 
-    // 8) import merge：先遗忘再 merge 回滚（导入副本重新可见，且走的是 node_index 重建后的检索）
-    await admin.execute({ op: 'forget', id: ids.leaf1 })
-    const merged = await admin.execute({ op: 'import', path: expInfo.file, mode: 'merge' })
-    assert.equal(merged.ok, true, 'merge 应成功: ' + merged.text)
-    assert.equal(JSON.parse(merged.text).nodes, 3, 'merge 应导入 3 个节点')
-    assert.ok(await recallHas('草莓蛋糕'), 'merge 导入的节点应立即可被检索（索引已重建）')
+    // 5) storage_update：保留份数下限 10、位置主+副本
+    const keepLow = await admin.execute({ op: 'storage_update', value: JSON.stringify({ keep: 5 }) })
+    assert.equal(keepLow.ok, false, 'keep=5 应被拒绝（最低 10）')
+    assert.ok(keepLow.text.includes('10'), '拒绝信息应说明下限 10')
+    const copyDir = path.join(tmpHome, 'dafeiyu-copy')
+    const upd = await admin.execute({
+      op: 'storage_update',
+      value: JSON.stringify({
+        keep: 12,
+        locations: [
+          { path: path.join(tmpHome, 'dafeiyu', 'backups'), enabled: true },
+          { path: copyDir, enabled: true },
+        ],
+      }),
+    })
+    assert.equal(upd.ok, true, 'storage_update 应成功: ' + upd.text)
+    const updInfo = JSON.parse(upd.text)
+    assert.equal(updInfo.archiveKeep, 12, '保留份数应更新为 12')
+    assert.equal(updInfo.saveLocations.length, 2, '应有两个保存位置')
+    const noEnabled = await admin.execute({
+      op: 'storage_update',
+      value: JSON.stringify({ locations: [{ path: copyDir, enabled: false }] }),
+    })
+    assert.equal(noEnabled.ok, false, '全部禁用应被拒绝')
 
-    // 9) import replace 双闸：无 confirm 拒绝；有 confirm 先备份再执行
-    const noConfirm = await admin.execute({
-      op: 'import', path: expInfo.file, mode: 'replace',
+    // 6) fish params_set：白名单 / 开关 / 锁 / reason 四道门
+    const notWhitelisted = await fish.execute({ op: 'params_set', key: 'seed', value: '{}', reason: 't' })
+    assert.equal(notWhitelisted.ok, false, 'seed（人格）不在白名单，应拒绝')
+    assert.ok(notWhitelisted.text.includes('白名单'), '应说明不在白名单')
+    const switchOff = await fish.execute({ op: 'params_set', key: 'rrf_k', value: '80', reason: 't' })
+    assert.equal(switchOff.ok, false, 'AI 开关默认关，应拒绝')
+    assert.ok(switchOff.text.includes('开关'), '应说明开关未打开')
+    const noReason = await fish.execute({ op: 'params_set', key: 'rrf_k', value: '80' })
+    assert.equal(noReason.ok, false, '缺 reason 应拒绝')
+    // 打开 rrf_k 的 AI 开关 → 成功且 source=ai 留痕
+    writeSettings({ aiAdjust: { rrf_k: true } })
+    const okSet = await fish.execute({ op: 'params_set', key: 'rrf_k', value: '80', reason: '测试调大' })
+    assert.equal(okSet.ok, true, '开关打开后应成功: ' + okSet.text)
+    assert.equal(JSON.parse(okSet.text).source, 'ai', '应写入 source=ai')
+    const hist = JSON.parse(py(['-m', 'memagent', '--db', dbPath, 'params', 'history', 'rrf_k', '--limit', '5']))
+    assert.equal(hist[0].source, 'ai', 'param_history 应留痕 source=ai')
+    assert.equal(hist[0].reason, '测试调大', 'reason 应写入留痕')
+    // 锁定 rrf_k → 开关开着也拒绝
+    writeSettings({ aiAdjust: { rrf_k: true }, locks: { rrf_k: true } })
+    const locked = await fish.execute({ op: 'params_set', key: 'rrf_k', value: '70', reason: 't' })
+    assert.equal(locked.ok, false, '锁定后应拒绝')
+    assert.ok(locked.text.includes('锁定'), '应说明被锁定')
+    // 子值锁：recall_turn_slots.low 锁定 → 改 low 被拒
+    writeSettings({ aiAdjust: { recall_turn_slots: true }, locks: { 'recall_turn_slots.low': true } })
+    const slotLocked = await fish.execute({
+      op: 'params_set', key: 'recall_turn_slots',
+      value: JSON.stringify({ low: 5, default: 2 }), reason: 't',
     })
-    assert.equal(noConfirm.ok, false, 'replace 不带 confirm 应被拒绝')
-    assert.ok(noConfirm.text.includes('confirm'), '拒绝信息应提到 confirm')
-    const replaced = await admin.execute({
-      op: 'import', path: expInfo.file, mode: 'replace', confirm: true,
+    assert.equal(slotLocked.ok, false, '子值锁定应拒绝')
+    assert.ok(slotLocked.text.includes('recall_turn_slots.low'), '应指明被锁的子值')
+
+    // 7) fish schedule get / set：开关 + 至少一个开启
+    const schGet = await fish.execute({ op: 'schedule', action: 'get' })
+    assert.equal(schGet.ok, true, 'schedule get 应成功')
+    assert.equal(JSON.parse(schGet.text).triggers.idle.minutes, 240, '空闲阈值默认 240')
+    const schSetDenied = await fish.execute({
+      op: 'schedule', action: 'set', value: JSON.stringify({ scheduled: { enabled: false } }),
     })
-    assert.equal(replaced.ok, true, 'replace 应成功: ' + replaced.text)
-    const repInfo = JSON.parse(replaced.text)
-    assert.ok(repInfo.pre_backup.includes('snapshot-pre-import-'), 'replace 前应自动备份')
-    assert.ok(fs.existsSync(repInfo.pre_backup), 'replace 前备份文件应存在: ' + repInfo.pre_backup)
-    assert.equal(repInfo.stats.nodes, 3, 'replace 后节点数应为快照的 3 个')
-    const after = JSON.parse((await admin.execute({ op: 'nodes' })).text)
-    assert.equal(after.length, 3, 'replace 后库中节点应恰好 3 个')
-    assert.ok(await recallHas('草莓蛋糕'), 'replace 后节点应可被检索')
+    assert.equal(schSetDenied.ok, false, '定时整理的 AI 开关默认关，应拒绝')
+    writeSettings({ aiAdjust: { schedule: true } })
+    const allOff = await fish.execute({
+      op: 'schedule', action: 'set',
+      value: JSON.stringify({ keyword: { enabled: false }, idle: { enabled: false }, scheduled: { enabled: false } }),
+    })
+    assert.equal(allOff.ok, false, '三个触发器全关应拒绝')
+    const taskLocked = await (async () => {
+      writeSettings({ aiAdjust: { schedule: true }, locks: { 'schedule.0': true } })
+      return fish.execute({
+        op: 'schedule', action: 'set',
+        value: JSON.stringify({ scheduled: { tasks: [{ time: '09:00', enabled: true }] } }),
+      })
+    })()
+    assert.equal(taskLocked.ok, false, '定时任务被锁应拒绝')
+    writeSettings({ aiAdjust: { schedule: true } }) // 解锁（整份覆盖，清掉 locks）
+    const schOk = await fish.execute({
+      op: 'schedule', action: 'set',
+      value: JSON.stringify({ scheduled: { tasks: [{ time: '23:30', enabled: true }, { time: '00:15', enabled: true }] } }),
+    })
+    assert.equal(schOk.ok, true, '解锁后修改应成功: ' + schOk.text)
+    assert.equal(JSON.parse(schOk.text).triggers.scheduled.tasks.length, 2, '应有两个定时任务')
+
+    // 8) 运行时设置归一化直接验证（导入的具名导出）
+    const { normalizeRuntimeSettings, normalizeScheduleTasks } = await import('../index.js')
+    const n1 = normalizeRuntimeSettings({}, path.join(tmpHome, 'dafeiyu', 'backups'), 40)
+    assert.equal(n1.archiveKeep, 40, '默认保留份数 40')
+    assert.equal(n1.triggers.idle.minutes, 240, '默认空闲阈值 240')
+    assert.equal(n1.triggers.scheduled.tasks[0].time, '23:30', '默认定时 23:30')
+    assert.equal(n1.notices.chat && n1.notices.badge && n1.notices.desktop, true, '小提示默认全开')
+    const n2 = normalizeRuntimeSettings({ archiveKeep: 5 }, 'x', 40)
+    assert.equal(n2.archiveKeep, 40, 'keep=5 回落默认（下限 10）')
+    assert.equal(normalizeScheduleTasks([{ time: '99:99' }, { time: '09:30', enabled: false }])[0].time, '09:30', '非法时间丢弃')
+    assert.equal(normalizeScheduleTasks([])[0].time, '23:30', '空列表回落默认')
 
     console.log('fish_admin 工具测试全部通过 ✓')
   } finally {

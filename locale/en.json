@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Dafeiyu memory",
-    "description": "Gives the assistant a growing long-term memory (memagent): every turn recalls memories, mood, goals, reflections and intents into context; every reply is written back; she can speak up on her own through the outbox. The fish tool reads and operates her memory under the user's control. Requires Python 3.10+ and the memagent package on the same machine."
+    "description": "Gives the assistant a growing long-term memory (memagent): every turn recalls memories, mood, goals, reflections and intents into context; every reply is written back; on a sleep word, an idle timeout, or a schedule she consolidates the day into a memory tree and archives it to one or more locations; she can speak up on her own. All data stays on this machine — no cloud, no network.",
+    "detail": "docs/DETAIL.md"
   }
 }

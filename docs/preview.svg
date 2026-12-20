@@ -1,0 +1,75 @@
+<svg width="640" height="300" viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" role="img">
+  <!-- 无文字特性图：三个面板 = ①每轮召回回写 ②说「睡觉」/空闲/定时自动整理 ③多位置归档+留痕可回滚 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eef2ff"/>
+      <stop offset="1" stop-color="#e6f4f1"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#f4f7fb"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="640" height="300" fill="url(#bg)"/>
+  <g stroke="#c3cfe0" stroke-width="1.5" fill="none" opacity="0.8">
+    <path d="M40 250 q120 -40 200 0 t200 0 t200 0"/>
+    <path d="M60 262 q120 -40 200 0 t200 0 t120 0"/>
+  </g>
+
+  <!-- 面板 1：对话气泡（每轮召回/回写） -->
+  <g>
+    <rect x="36" y="36" width="176" height="180" rx="18" fill="url(#card)" stroke="#d5ddef" stroke-width="2"/>
+    <rect x="58" y="60" width="86" height="20" rx="10" fill="#dbe4ff" stroke="#b9c6f2" stroke-width="1.5"/>
+    <rect x="74" y="92" width="100" height="16" rx="8" fill="#e3f3ee" stroke="#bfe0d6" stroke-width="1.5"/>
+    <rect x="58" y="120" width="66" height="16" rx="8" fill="#eef0f6" stroke="#cfd6e6" stroke-width="1.5"/>
+    <rect x="58" y="144" width="86" height="16" rx="8" fill="#eef0f6" stroke="#cfd6e6" stroke-width="1.5"/>
+    <path d="M58 196 q-2 -18 18 -18 q-4 10 2 18 z" fill="#dbe4ff" stroke="#b9c6f2" stroke-width="1.5"/>
+    <!-- 循环箭头 -->
+    <path d="M148 190 a26 26 0 1 1 8 -48" fill="none" stroke="#6d85f7" stroke-width="4" stroke-linecap="round"/>
+    <path d="M148 138 l12 2 l-4 12" fill="none" stroke="#6d85f7" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- 面板 2：月亮 + 时钟（睡觉/空闲/定时自动整理） -->
+  <g>
+    <rect x="232" y="36" width="176" height="180" rx="18" fill="url(#card)" stroke="#d5ddef" stroke-width="2"/>
+    <path d="M296 76 a30 30 0 1 0 30 46 a24 24 0 0 1 -30 -46 z" fill="#8f9ff5" stroke="#7a8be8" stroke-width="2"/>
+    <circle cx="308" cy="96" r="5" fill="#c7d0fb"/>
+    <circle cx="326" cy="112" r="3.5" fill="#c7d0fb"/>
+    <circle cx="294" cy="118" r="3" fill="#c7d0fb"/>
+    <circle cx="316" cy="140" r="9" fill="#fff" stroke="#8f9ff5" stroke-width="2.5"/>
+    <path d="M316 134 l0 7 l5 4" fill="none" stroke="#8f9ff5" stroke-width="2.5" stroke-linecap="round"/>
+    <!-- 树形：记忆整理成树 -->
+    <path d="M300 198 v-18" stroke="#63b39c" stroke-width="4" stroke-linecap="round"/>
+    <path d="M300 186 q-14 -10 -24 -26 M300 182 q14 -10 24 -26" stroke="#63b39c" stroke-width="4" stroke-linecap="round" fill="none"/>
+    <circle cx="272" cy="156" r="7" fill="#8fd6bd"/>
+    <circle cx="328" cy="152" r="7" fill="#8fd6bd"/>
+    <circle cx="300" cy="142" r="8" fill="#a5e0cc"/>
+  </g>
+
+  <!-- 面板 3：多位置归档 + 回滚 -->
+  <g>
+    <rect x="428" y="36" width="176" height="180" rx="18" fill="url(#card)" stroke="#d5ddef" stroke-width="2"/>
+    <!-- 数据库柱（本机） -->
+    <ellipse cx="492" cy="86" rx="26" ry="11" fill="#dbe4ff" stroke="#b9c6f2" stroke-width="2"/>
+    <path d="M466 86 v34 q0 11 26 11 t26 -11 v-34" fill="#e8edff" stroke="#b9c6f2" stroke-width="2"/>
+    <ellipse cx="492" cy="120" rx="26" ry="11" fill="#ffffff" stroke="#b9c6f2" stroke-width="2"/>
+    <!-- 两个副本位置 -->
+    <rect x="462" y="146" width="60" height="26" rx="8" fill="#e3f3ee" stroke="#bfe0d6" stroke-width="2"/>
+    <rect x="470" y="152" width="44" height="7" rx="3.5" fill="#bfe0d6"/>
+    <rect x="470" y="162" width="30" height="6" rx="3" fill="#bfe0d6" opacity="0.7"/>
+    <circle cx="560" cy="159" r="17" fill="#fff" stroke="#63b39c" stroke-width="2.5"/>
+    <path d="M560 166 l0 -14" stroke="#63b39c" stroke-width="3" stroke-linecap="round"/>
+    <path d="M552 160 l-5 -5 M568 160 l5 -5" stroke="#63b39c" stroke-width="3" stroke-linecap="round" fill="none"/>
+    <!-- 回滚箭头 -->
+    <path d="M516 200 h44 a12 12 0 0 1 0 24 h-14" fill="none" stroke="#e3a14c" stroke-width="4" stroke-linecap="round"/>
+    <path d="M540 218 l-10 6 l12 2" fill="none" stroke="#e3a14c" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- 大肥鱼吉祥物 -->
+  <g>
+    <ellipse cx="612" cy="262" rx="26" ry="15" fill="#6d85f7"/>
+    <path d="M586 262 q-4 -16 8 -18 q6 10 8 18 z" fill="#5c74e6"/>
+    <circle cx="618" cy="257" r="2.4" fill="#1a1f28"/>
+    <path d="M600 268 q8 4 16 0" stroke="#1a1f28" stroke-width="2" fill="none" stroke-linecap="round"/>
+  </g>
+</svg>

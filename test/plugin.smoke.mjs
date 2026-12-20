@@ -65,7 +65,9 @@ async function main() {
     assert.equal(typeof fish.execute, 'function')
     assert.deepEqual(fishAdmin.parameters.required, ['op'])
     assert.deepEqual(fishAdmin.parameters.properties.op.enum,
-      ['forget', 'unforget', 'export', 'import', 'nodes', 'replay'])
+      ['export', 'nodes', 'replay', 'storage', 'storage_update'])
+    assert.ok(fish.parameters.properties.op.enum.includes('params_set'), 'fish 应有 params_set op')
+    assert.ok(fish.parameters.properties.op.enum.includes('schedule'), 'fish 应有 schedule op')
     assert.equal(typeof fishAdmin.execute, 'function')
 
     // 3) pre-step 注入

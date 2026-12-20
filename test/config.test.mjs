@@ -39,6 +39,9 @@ assert.equal(normalizeConfig({ pulseEveryMs: 'nope', pollIntervalMs: 5 * MIN }).
 assert.equal(normalizeConfig({ timeoutMs: 100 }).timeoutMs, 30000, 'timeoutMs 低于 5 秒应回落')
 assert.equal(normalizeConfig({ bridgeMaxTokens: 10 }).bridgeMaxTokens, 8192, 'bridgeMaxTokens 过小应回落')
 assert.equal(normalizeConfig({ archiveKeep: 0 }).archiveKeep, 40, 'archiveKeep 小于 1 应回落')
+assert.equal(normalizeConfig({ archiveKeep: 5 }).archiveKeep, 40, 'archiveKeep 小于 10 应回落（0.1.2 下限 10）')
+assert.equal(normalizeConfig({ archiveKeep: 10 }).archiveKeep, 10, 'archiveKeep=10 应采纳')
+assert.equal(normalizeConfig({ archiveKeep: 120 }).archiveKeep, 120, 'archiveKeep=120 应采纳')
 
 // 8) 类型兜底：非字符串/非布尔的字段应回落默认
 const c = normalizeConfig({ pythonPath: 123, turnEnabled: 'yes', dbPath: null })

@@ -14,6 +14,7 @@
  *   否则备份出来的是旧数据。
  * - 只在 daily 成功后（或用户手动 backup）调用，避开写入中途。
  * - 按文件名（时间戳）保留最近 N 份，旧的自动清理。
+ * - 0.1.2：支持多目标目录（主位置 + 副本位置），每个位置独立归档、独立轮转。
  *
  * @module @local/dsh-dafeiyu/archive
  */
@@ -163,18 +164,21 @@ function prune(directory, keep) {
 /**
  * 归档一个记忆数据目录。
  * @param source 数据目录（绝对路径或相对 cwd）
- * @param outDir 备份目录；允许位于数据目录内部，白名单收集天然避开自身
- * @param options.keep 保留份数，默认 40
+ * @param outDir 备份目录（或目录数组，0.1.2 多目标）；允许位于数据目录内部，
+ *               白名单收集天然避开自身
+ * @param options.keep 每个目标位置的保留份数，默认 40（下限 10）
  * @param options.dbFile 明确的库文件路径（config.dbPath），缺省时在 source 里找 mem.db
  * @param options.logger 宿主 logger
- * @returns {{ file: string, removed: string[], entryCount: number }}
+ * @returns {{ files: {file,removed,entryCount}[], file: string, removed: string[], entryCount: number }}
  */
 export async function archiveFolder(source, outDir, { keep = 40, logger, dbFile } = {}) {
   const resolvedSource = path.resolve(source)
   if (!fs.existsSync(resolvedSource)) throw new Error(`archive source does not exist: ${resolvedSource}`)
   if (!fs.statSync(resolvedSource).isDirectory()) throw new Error(`archive source is not a directory: ${resolvedSource}`)
-  const resolvedOut = path.resolve(outDir)
-  if (resolvedOut === resolvedSource) {
+  const dirs = (Array.isArray(outDir) ? outDir : [outDir])
+    .map((dir) => path.resolve(dir))
+    .filter((dir) => dir !== resolvedSource)
+  if (dirs.length === 0) {
     throw new Error('archive directory must not be the memory directory itself')
   }
 
@@ -183,43 +187,51 @@ export async function archiveFolder(source, outDir, { keep = 40, logger, dbFile 
     throw new Error(`no memory data found in ${resolvedSource}（需要 mem.db 或 backups/snapshot-*.json）`)
   }
 
-  fs.mkdirSync(resolvedOut, { recursive: true })
-  const file = path.join(resolvedOut, `memory-${timestamp()}.zip`)
   const staged = stage(resolvedSource, rels)
+  const files = []
   try {
-    try {
-      await run('tar', ['-a', '-c', '-f', file, '-C', staged.root, path.basename(staged.inner)])
-    } catch (tarError) {
-      if (typeof logger?.warn === 'function') {
-        logger.warn(`[dafeiyu/archive] tar 失败，改用 Compress-Archive: ${String(tarError)}`)
+    for (const resolvedOut of dirs) {
+      fs.mkdirSync(resolvedOut, { recursive: true })
+      const file = path.join(resolvedOut, `memory-${timestamp()}.zip`)
+      try {
+        await run('tar', ['-a', '-c', '-f', file, '-C', staged.root, path.basename(staged.inner)])
+      } catch (tarError) {
+        if (typeof logger?.warn === 'function') {
+          logger.warn(`[dafeiyu/archive] tar 失败，改用 Compress-Archive: ${String(tarError)}`)
+        }
+        const escapedInner = staged.inner.replace(/'/gu, "''")
+        const escapedFile = file.replace(/'/gu, "''")
+        await run('powershell', [
+          '-NoProfile', '-NonInteractive', '-Command',
+          `Compress-Archive -Path '${escapedInner}' -DestinationPath '${escapedFile}' -Force`,
+        ])
       }
-      const escapedInner = staged.inner.replace(/'/gu, "''")
-      const escapedFile = file.replace(/'/gu, "''")
-      await run('powershell', [
-        '-NoProfile', '-NonInteractive', '-Command',
-        `Compress-Archive -Path '${escapedInner}' -DestinationPath '${escapedFile}' -Force`,
-      ])
+      let entryCount = 0
+      try {
+        const listing = await capture('tar', ['-tf', file])
+        entryCount = listing.split(/\r?\n/u).filter((line) => line.trim() !== '').length
+      } catch {
+        entryCount = -1 // 无法核对时按「已生成文件」处理
+      }
+      if (entryCount === 0) {
+        try { fs.unlinkSync(file) } catch { /* ignore */ }
+        throw new Error(`archive contains no entries: ${file}`)
+      }
+      const removed = prune(resolvedOut, keep)
+      files.push({ file, removed, entryCount })
+      if (typeof logger?.info === 'function') {
+        logger.info(`[dafeiyu/archive] ${path.basename(file)}（${rels.length} 个记忆文件）`
+          + `${removed.length === 0 ? '' : `，清理 ${removed.length} 份旧归档`}`)
+      }
     }
   } finally {
     try { fs.rmSync(staged.root, { recursive: true, force: true }) } catch { /* 临时目录清理失败可忽略 */ }
   }
-
-  let entryCount = 0
-  try {
-    const listing = await capture('tar', ['-tf', file])
-    entryCount = listing.split(/\r?\n/u).filter((line) => line.trim() !== '').length
-  } catch {
-    entryCount = -1 // 无法核对时按「已生成文件」处理
+  const flatRemoved = files.flatMap((entry) => entry.removed)
+  return {
+    files,
+    file: files[0]?.file ?? '',
+    removed: flatRemoved,
+    entryCount: files[0]?.entryCount ?? -1,
   }
-  if (entryCount === 0) {
-    try { fs.unlinkSync(file) } catch { /* ignore */ }
-    throw new Error(`archive contains no entries: ${file}`)
-  }
-
-  const removed = prune(resolvedOut, keep)
-  if (typeof logger?.info === 'function') {
-    logger.info(`[dafeiyu/archive] ${path.basename(file)}（${rels.length} 个记忆文件）`
-      + `${removed.length === 0 ? '' : `，清理 ${removed.length} 份旧归档`}`)
-  }
-  return { file, removed, entryCount }
 }

@@ -85,8 +85,92 @@ export function normalizeConfig(raw) {
   )
   c.timeoutMs = num(c.timeoutMs, DEFAULTS.timeoutMs, 5000)
   c.bridgeMaxTokens = num(c.bridgeMaxTokens, DEFAULTS.bridgeMaxTokens, 256)
-  c.archiveKeep = num(c.archiveKeep, DEFAULTS.archiveKeep, 1)
+  // 0.1.2：管理工具口径——备份超过保留数量才删除，最低保留 10 份
+  c.archiveKeep = num(c.archiveKeep, DEFAULTS.archiveKeep, 10)
   return c
+}
+
+/** 0.1.2 运行时设置文件（插件页 UI 读写、即时生效、与 cordis 配置解耦；
+ *  存于数据目录，重启不丢）。 */
+const SETTINGS_FILE = 'settings.json'
+
+/** 0.1.2：AI 自行调整白名单（params 表键）。A 组（节奏+检索调优）+ B 组（记忆机制）。 */
+export const AI_PARAM_KEYS = new Set([
+  // A 组
+  'pulse_quiet_start', 'pulse_quiet_end', 'pulse_min_gap_minutes', 'pulse_daily_cap',
+  'pulse_recent_turn_gate_minutes', 'pulse_dedup_days', 'intent_daily_cap',
+  'inject_char_budget', 'intent_inject_count', 'cluster_radius', 'match_threshold',
+  'recall_limit_max', 'recall_turn_slots', 'rrf_k', 'rrf_w_lex', 'rrf_w_value',
+  'bm25_k1', 'bm25_b',
+  // B 组
+  'temp_intent_days', 'sleep_decay_factor', 'cooldown_minutes', 'drive_abandon_days',
+  'goal_dormant_days', 'goal_dormant_drive', 'belief_daily_cap', 'intent_keep_days',
+])
+
+/** E 组：fish 行为类通道（现状 AI 就能调 → 开关默认开，保持体感）。 */
+export const AI_OP_KEYS = new Set(['pulseEveryMs', 'sleepWords'])
+
+/** 触发器类运行时键（aiAdjust 里额外允许的键，默认关）。 */
+export const AI_RUNTIME_KEYS = new Set(['idle', 'schedule'])
+
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
+
+/** 定时任务列表归一化：非法时间丢弃；空列表回落到默认 23:30。 */
+export function normalizeScheduleTasks(tasks) {
+  const list = Array.isArray(tasks) ? tasks : []
+  const out = []
+  for (const t of list) {
+    if (!t || typeof t.time !== 'string' || !TIME_RE.test(t.time)) continue
+    out.push({ time: t.time, enabled: t.enabled !== false })
+  }
+  return out.length > 0 ? out : [{ time: '23:30', enabled: true }]
+}
+
+/** 运行时设置归一化（导出仅为可测试性）。fallbackDir：无保存位置时的默认主位置。 */
+export function normalizeRuntimeSettings(raw, fallbackDir, fallbackKeep) {
+  const s = (raw && typeof raw === 'object') ? raw : {}
+  const numInt = (v, fb, lo, hi) => (Number.isInteger(v) && v >= lo && v <= hi ? v : fb)
+  const keep = numInt(s.archiveKeep, numInt(fallbackKeep, 40, 10, 500), 10, 500)
+  const rawLocs = Array.isArray(s.saveLocations) ? s.saveLocations : []
+  const locs = []
+  for (const loc of rawLocs) {
+    if (loc && typeof loc.path === 'string' && loc.path.trim() !== '') {
+      locs.push({ path: loc.path.trim(), enabled: loc.enabled !== false })
+    }
+  }
+  const saveLocations = locs.length > 0
+    ? locs
+    : [{ path: String(fallbackDir || ''), enabled: true }]
+  const triggers = {
+    keyword: { enabled: s.triggers?.keyword?.enabled !== false },
+    idle: {
+      enabled: s.triggers?.idle?.enabled !== false,
+      minutes: numInt(s.triggers?.idle?.minutes, 240, 30, 10080),
+      onlyPending: s.triggers?.idle?.onlyPending !== false,
+      maxOncePerDay: s.triggers?.idle?.maxOncePerDay !== false,
+    },
+    scheduled: {
+      enabled: s.triggers?.scheduled?.enabled !== false,
+      tasks: normalizeScheduleTasks(s.triggers?.scheduled?.tasks),
+      catchUp: s.triggers?.scheduled?.catchUp !== false,
+    },
+  }
+  const notices = {
+    chat: s.notices?.chat !== false,
+    badge: s.notices?.badge !== false,
+    desktop: s.notices?.desktop !== false,
+  }
+  const aiAdjust = {}
+  const rawAdjust = (s.aiAdjust && typeof s.aiAdjust === 'object') ? s.aiAdjust : {}
+  for (const key of [...AI_PARAM_KEYS, ...AI_OP_KEYS, ...AI_RUNTIME_KEYS]) {
+    if (rawAdjust[key] === true || rawAdjust[key] === false) aiAdjust[key] = rawAdjust[key]
+  }
+  const locks = {}
+  const rawLocks = (s.locks && typeof s.locks === 'object') ? s.locks : {}
+  for (const [key, val] of Object.entries(rawLocks)) {
+    if (val === true && /^[\w.#-]{1,64}$/.test(key)) locks[key] = true
+  }
+  return { saveLocations, archiveKeep: keep, triggers, notices, aiAdjust, locks }
 }
 
 /** 睡觉触发词表：用户说出其中任一词，本轮结束后跑一次 daily。 */
@@ -236,12 +320,19 @@ const TOOL_PARAMETERS = {
       enum: ['recall', 'goals', 'goal_tree', 'reflections', 'growth', 'facts',
         'fact_set', 'fact_unset', 'fact_rollback', 'intents', 'care_list',
         'care_add', 'care_resolve', 'beliefs', 'belief_approve', 'belief_reject',
-        'params_show', 'pulse', 'daily', 'backup', 'pulse_every', 'sleep_words'],
+        'params_show', 'params_set', 'pulse', 'daily', 'backup', 'pulse_every',
+        'sleep_words', 'schedule'],
       description: 'Operation to run against the memory system.',
     },
     query: { type: 'string', description: 'Recall query text (op=recall).' },
-    key: { type: 'string', description: 'Fact key (op=fact_set/fact_unset/fact_rollback).' },
-    value: { type: 'string', description: 'Fact value (op=fact_set). Question-like values are rejected by the memory gate.' },
+    key: { type: 'string', description: 'Fact key (op=fact_set/fact_unset/fact_rollback) or parameter key (op=params_set).' },
+    value: { type: 'string', description: 'Fact value (op=fact_set; question-like values are rejected) or parameter value (op=params_set) or JSON object string (op=schedule action=set).' },
+    reason: { type: 'string', description: 'Required for op=params_set: why the assistant adjusts this parameter and what effect it expects. Written to the audit log (source=ai) and rollback-able.' },
+    action: {
+      type: 'string',
+      enum: ['get', 'set'],
+      description: 'op=schedule: get reads consolidation trigger config; set writes it (JSON in value).',
+    },
     topic: { type: 'string', description: 'Care topic, de-identified (op=care_add).' },
     days: { type: 'integer', description: 'Expiry in days from now (op=care_add).' },
     salience: { type: 'number', description: 'Salience 0~1 (op=care_add).' },
@@ -307,30 +398,19 @@ const TOOL_OPS = {
   daily: () => ['daily'],
 }
 
-/** fish_admin 工具：记忆库管理（定向遗忘 / 快照导入导出 / 节点查看 / 时间线）。 */
+/** fish_admin 工具：记忆库管理（0.1.2 收敛：只读查看 + 导出 + 保存位置/保留份数）。 */
 const ADMIN_TOOL_PARAMETERS = {
   type: 'object',
   properties: {
     op: {
       type: 'string',
-      enum: ['forget', 'unforget', 'export', 'import', 'nodes', 'replay'],
+      enum: ['export', 'nodes', 'replay', 'storage', 'storage_update'],
       description: 'Administrative operation on the memory store.',
     },
-    id: { type: 'integer', description: 'Node id (op=forget/unforget/replay).' },
+    id: { type: 'integer', description: 'Node id (op=replay).' },
     subtree: {
       type: 'boolean',
-      description: 'Include descendant nodes (op=forget/unforget/replay).',
-    },
-    path: {
-      type: 'string',
-      description: 'Snapshot file (op=import): an absolute path inside the backups '
-        + 'directory, or a file name inside it.',
-    },
-    mode: {
-      type: 'string',
-      enum: ['merge', 'replace'],
-      description: 'Import mode (op=import, default merge). replace wipes the store '
-        + 'and REQUIRES confirm=true; an automatic pre-import backup is exported first.',
+      description: 'Include descendant nodes (op=replay).',
     },
     type: {
       type: 'string',
@@ -343,24 +423,22 @@ const ADMIN_TOOL_PARAMETERS = {
       description: 'Filter node status (op=nodes).',
     },
     protect: { type: 'integer', description: 'Filter protect_level (op=nodes).' },
-    confirm: {
-      type: 'boolean',
-      description: 'Must be true for op=import with mode=replace.',
+    value: {
+      type: 'string',
+      description: 'op=storage_update: JSON object {"locations":[{"path","enabled"}],"keep":N}'
+        + ' — save locations (primary + copies, absolute paths, cross-drive allowed) and'
+        + ' archive keep count (minimum 10). Nothing else can be changed here.',
     },
   },
   required: ['op'],
 }
 
 /** fish_admin 的只读操作（并发安全、卡片类型）。 */
-const ADMIN_READ_OPS = new Set(['export', 'nodes', 'replay'])
+const ADMIN_READ_OPS = new Set(['export', 'nodes', 'replay', 'storage'])
 
 /** op → memagent CLI 参数映射；export 的 --out 由 execute 注入受控路径。 */
 const ADMIN_TOOL_OPS = {
-  forget: (a) => ['forget', String(a.id), ...(a.subtree ? ['--subtree'] : [])],
-  unforget: (a) => ['unforget', String(a.id), ...(a.subtree ? ['--subtree'] : [])],
   export: (_a, outPath) => ['export', '--out', outPath],
-  import: (a, resolvedPath) => ['import', resolvedPath,
-    ...(a.mode ? ['--mode', String(a.mode)] : [])],
   nodes: (a) => ['nodes',
     ...(a.type ? ['--type', a.type] : []),
     ...(a.status ? ['--status', a.status] : []),
@@ -393,6 +471,57 @@ export async function apply(ctx, rawConfig) {
     log(ctx, 'warn', '未找到可用的 Python 解释器：记忆注入/回写/主动开口将静默降级')
   }
 
+  // ---- 0.1.2 运行时设置（插件页 UI 与 AI 开关/锁/触发器的落盘处）----
+  const settingsFile = path.join(dataRoot, SETTINGS_FILE)
+  const readRuntimeSettings = () => {
+    try {
+      const data = JSON.parse(fs.readFileSync(settingsFile, 'utf8'))
+      return data && typeof data === 'object' ? data : {}
+    } catch {
+      return {}
+    }
+  }
+  const writeRuntimeSettings = (next) => {
+    fs.mkdirSync(dataRoot, { recursive: true })
+    const tmp = `${settingsFile}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+    fs.renameSync(tmp, settingsFile)
+  }
+  // 默认主保存位置：旧 archiveDir 配置优先（向后兼容），否则数据目录/backups
+  const defaultSaveDir = config.archiveDir || path.join(dataRoot, 'backups')
+  const effectiveRuntime = () => normalizeRuntimeSettings(
+    readRuntimeSettings(), defaultSaveDir, config.archiveKeep)
+  const activeSaveDirs = () => effectiveRuntime().saveLocations
+    .filter((loc) => loc.enabled).map((loc) => loc.path)
+  const effectiveKeep = () => effectiveRuntime().archiveKeep
+  /** 某项的「AI 可自行调整」是否开启：E 组默认开，其余默认关；用户覆盖优先。 */
+  const aiOn = (key) => {
+    const map = (readRuntimeSettings().aiAdjust) || {}
+    if (Object.prototype.hasOwnProperty.call(map, key)) return map[key] === true
+    return AI_OP_KEYS.has(key)
+  }
+  const isLocked = (key) => !!((readRuntimeSettings().locks) || {})[key]
+  const localDateStr = () => {
+    const d = new Date()
+    const pad = (v) => String(v).padStart(2, '0')
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  }
+
+  // ---- 只读状态缓存（触发器与状态概览共用）----
+  let baseEnv = {}
+  let statusCache = null
+  let statusCacheAt = 0
+  const getStatus = async () => {
+    if (!statusCache || Date.now() - statusCacheAt > 10000) {
+      const r = await runCli(config, ['status'], {
+        timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python,
+      })
+      statusCache = (r.ok && r.data) ? r.data : null
+      statusCacheAt = Date.now()
+    }
+    return statusCache
+  }
+
   /** 每个根会话最近一次真实用户输入与最后提交的助手回复（回合收尾时成对写回）。 */
   const lastUserText = new Map()
   const pendingWrite = new Map()
@@ -413,7 +542,7 @@ export async function apply(ctx, rawConfig) {
       log(ctx, 'warn', `模型环回桥启动失败，memagent 将退回离线桩: ${String(error)}`)
     }
   }
-  const baseEnv = {
+  baseEnv = {
     ...(bridge === undefined ? {} : {
       MEMAGENT_LLM_BACKEND: 'openai',
       MEMAGENT_LLM_BASE_URL: bridge.baseURL,
@@ -435,36 +564,185 @@ export async function apply(ctx, rawConfig) {
   // archive.js 内部按白名单只收 mem.db(+wal/shm) 与 backups/snapshot-*.json。
   const archiveSource = config.archiveSource
     || (bundled ? dataRoot : path.join(rt.cwd || moduleDir, 'memagent'))
-  const archiveDir = config.archiveDir || path.join(dataRoot, 'backups')
   // 明确的库文件：优先 config.dbPath；开发形态下 mem.db 就在归档源里，交给目录探测
   const archiveDb = config.dbPath ? path.resolve(config.dbPath) : ''
+  // 0.1.2：多目标归档——主位置 + 副本位置，每个位置独立轮转（archiveKeep ≥10）
   const archiveNow = async (reason) => {
     try {
-      const result = await archiveFolder(archiveSource, archiveDir, {
-        keep: config.archiveKeep,
+      const dirs = activeSaveDirs()
+      const result = await archiveFolder(archiveSource, dirs, {
+        keep: effectiveKeep(),
         logger: ctx.logger,
         dbFile: archiveDb,
       })
-      log(ctx, 'info', `记忆已归档（${reason}）：${result.file}`)
-      return { ok: true, text: result.file, removed: result.removed }
+      const files = (result.files || []).map((entry) => entry.file)
+      log(ctx, 'info', `记忆已归档（${reason}）：${files.join('；')}`)
+      return { ok: true, text: files.join('\n'), removed: result.removed, files }
     } catch (error) {
       log(ctx, 'warn', `记忆归档失败（${reason}）: ${String(error)}`)
       return { ok: false, text: String(error) }
     }
   }
 
-  // ---- daily：手动触发词（睡觉）或 fish 工具调用 ----
+  // ---- daily：手动触发词（睡觉）或 fish 工具调用 / 0.1.2 触发器 ----
+  let dailyRunning = false
+  let lastDailyAt = null // 内存缓存（meta.last_daily），重启后由 getStatus 回填
+  const ranToday = () => lastDailyAt !== null
+    && String(lastDailyAt).slice(0, 10) === localDateStr()
+  let noticePending = null // 整理完成后待注入的会话轻提示
   const runDaily = async (reason) => {
+    if (dailyRunning) return { ok: false, text: '已有整理任务进行中，本次跳过' }
+    dailyRunning = true
     const result = await runCli(config, ['daily'], {
       timeoutMs: Math.max(timeoutMs, 240000), cwd: rt.cwd, env: baseEnv, python: rt.python,
     })
     if (!result.ok) {
+      dailyRunning = false
       log(ctx, 'warn', `daily 失败（${reason}）: ${result.error}`)
       return { ok: false, text: String(result.error ?? 'unknown error') }
     }
-    log(ctx, 'info', `daily 完成（${reason}），开始归档`)
-    const archived = await archiveNow(`daily:${reason}`)
-    return { ok: true, text: JSON.stringify({ daily: result.data, archive: archived.text }) }
+    try {
+      log(ctx, 'info', `daily 完成（${reason}），开始归档`)
+      const archived = await archiveNow(`daily:${reason}`)
+      lastDailyAt = new Date().toISOString()
+      // 自动触发（空闲/定时）的整理记录触发来源，供状态徽标显示
+      if (reason.startsWith('空闲') || reason.startsWith('定时')) {
+        const raw = readRuntimeSettings()
+        raw.lastAutoDaily = { at: lastDailyAt, reason }
+        writeRuntimeSettings(raw)
+        noticePending = { reason, at: lastDailyAt }
+      }
+      statusCache = null // 整理完强制刷新状态缓存
+      return { ok: true, text: JSON.stringify({ daily: result.data, archive: archived.text }) }
+    } finally {
+      dailyRunning = false
+    }
+  }
+
+  // ---- 0.1.2 整理触发器：空闲 + 定时（多任务）+ 补跑；每天至多一次 ----
+  let lastActivityAt = Date.now()
+  const dailyTick = async () => {
+    try {
+      if (dailyRunning) return
+      const rt0 = effectiveRuntime()
+      const t = rt0.triggers
+      const onCount = [t.keyword.enabled, t.idle.enabled, t.scheduled.enabled]
+        .filter(Boolean).length
+      if (onCount === 0) return
+      const now = Date.now()
+      // 定时：任一到点且今天未整理过 → 触发（含错过后的补跑：启动后时间已过也算到点）
+      if (t.scheduled.enabled && !ranToday()) {
+        const tasks = (t.scheduled.tasks || []).filter((task) => task.enabled)
+        for (const task of tasks) {
+          const [h, m] = task.time.split(':').map(Number)
+          const at = new Date()
+          at.setHours(h, m, 0, 0)
+          if (now >= at.getTime()) {
+            await runDaily(`定时 ${task.time}`)
+            return
+          }
+        }
+      }
+      // 空闲：距最后对话 ≥ 阈值；默认要求当天有未整理内容；每天最多一次
+      if (t.idle.enabled && !ranToday()) {
+        if (now - lastActivityAt >= t.idle.minutes * 60000) {
+          let hasPending = true
+          if (t.idle.onlyPending) {
+            const st = await getStatus()
+            hasPending = st ? st.unconsumed_today > 0 : false
+          }
+          if (hasPending) await runDaily('空闲')
+        }
+      }
+    } catch (error) {
+      log(ctx, 'warn', `整理触发器异常: ${String(error)}`)
+    }
+  }
+
+  /** 子项锁命中检查：key 本身或其 JSON 子值被锁则返回锁定项名，否则 null。 */
+  const subLockHit = (key, value) => {
+    if (isLocked(key)) return key
+    if (key === 'recall_turn_slots') {
+      try {
+        const data = JSON.parse(String(value))
+        for (const slot of ['low', 'med', 'high', 'default']) {
+          if (slot in data && isLocked(`recall_turn_slots.${slot}`)) return `recall_turn_slots.${slot}`
+        }
+      } catch { /* 非法 JSON 交给 CLI 范围校验拒绝 */ }
+    }
+    return null
+  }
+
+  /** fish schedule 操作：受「AI 可自行调整」开关与子项锁约束的触发器读写。 */
+  const scheduleOp = async (args) => {
+    const action = String(args.action || 'get')
+    if (action === 'get') {
+      return {
+        ok: true, command: 'dafeiyu schedule',
+        text: JSON.stringify({
+          triggers: effectiveRuntime().triggers,
+          aiAdjust: { schedule: aiOn('schedule'), idle: aiOn('idle'), sleepWords: aiOn('sleepWords') },
+          locks: readRuntimeSettings().locks ?? {},
+        }, null, 2),
+      }
+    }
+    if (action !== 'set') {
+      return { ok: false, command: 'dafeiyu schedule', text: `unknown action: ${action}（只支持 get/set）` }
+    }
+    let value
+    try {
+      value = typeof args.value === 'string' ? JSON.parse(args.value) : args.value
+    } catch {
+      return { ok: false, command: 'dafeiyu schedule', text: 'value 需要 JSON 对象（{keyword?,idle?,scheduled?}）' }
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return { ok: false, command: 'dafeiyu schedule', text: 'value 需要 JSON 对象（{keyword?,idle?,scheduled?}）' }
+    }
+    const cur = effectiveRuntime().triggers
+    const next = {
+      keyword: { ...cur.keyword, ...(typeof value.keyword === 'object' ? value.keyword : {}) },
+      idle: { ...cur.idle, ...(typeof value.idle === 'object' ? value.idle : {}) },
+      scheduled: {
+        ...cur.scheduled,
+        ...(typeof value.scheduled === 'object' ? value.scheduled : {}),
+        tasks: normalizeScheduleTasks(value.scheduled?.tasks ?? cur.scheduled.tasks),
+      },
+    }
+    // 开关 + 锁门禁（按被修改的分区判断）
+    const denies = []
+    if (value.keyword !== undefined) {
+      if (!aiOn('sleepWords')) denies.push('关键词触发（开关未开）')
+      if (isLocked('sleepWords')) denies.push('关键词触发（已锁定）')
+    }
+    if (value.idle !== undefined) {
+      if (!aiOn('idle')) denies.push('空闲整理（开关未开）')
+      if (isLocked('idle')) denies.push('空闲整理（已锁定）')
+    }
+    if (value.scheduled !== undefined) {
+      if (!aiOn('schedule')) denies.push('定时整理（开关未开）')
+      if (isLocked('schedule')) denies.push('定时整理（已锁定）')
+      const locks = readRuntimeSettings().locks ?? {}
+      if (value.scheduled?.tasks !== undefined) {
+        next.scheduled.tasks.forEach((task, i) => {
+          if (locks[`schedule.${i}`]) denies.push(`定时任务 ${i + 1}（已锁定）`)
+        })
+      }
+    }
+    if (denies.length > 0) {
+      return {
+        ok: false, command: 'dafeiyu schedule',
+        text: `以下内容 AI 不能修改：${denies.join('、')}。可以告诉用户手动改，或请用户在插件页打开开关 / 解锁。`,
+      }
+    }
+    // 至少一个触发器开启
+    const onCount = [next.keyword.enabled, next.idle.enabled, next.scheduled.enabled].filter(Boolean).length
+    if (onCount === 0) {
+      return { ok: false, command: 'dafeiyu schedule', text: '三个整理触发器至少必须开启一个，拒绝保存。' }
+    }
+    const raw = readRuntimeSettings()
+    raw.triggers = next
+    writeRuntimeSettings(raw)
+    return { ok: true, command: 'dafeiyu schedule', text: JSON.stringify({ triggers: effectiveRuntime().triggers }, null, 2) }
   }
 
   // ---- 每轮：取记忆并注入上下文（只对根会话、轮次第一步、真实用户消息） ----
@@ -485,7 +763,11 @@ export async function apply(ctx, rawConfig) {
       }
       const userText = extractUserText(payload.messages)
       if (!userText) return decision
-      if (isSleepText(config, userText, dataRoot)) sleepPending.set(agent.session.id, true)
+      lastActivityAt = Date.now()
+      if (effectiveRuntime().triggers.keyword.enabled
+        && isSleepText(config, userText, dataRoot)) {
+        sleepPending.set(agent.session.id, true)
+      }
       const result = await runCli(config, ['turn', '--query', userText], {
         timeoutMs, cwd: rt.cwd, env: envFor(agent), python: rt.python,
       })
@@ -493,8 +775,16 @@ export async function apply(ctx, rawConfig) {
         if (!result.ok) log(ctx, 'warn', `turn 调用失败，本轮跳过注入: ${result.error}`)
         return decision
       }
-      const text = renderContext(result.data)
+      let text = renderContext(result.data)
       if (!text) return decision
+      // 0.1.2 整理完成轻提示：自动整理后，下一轮自然带一句（可关、24h 内有效）
+      if (noticePending && effectiveRuntime().notices.chat) {
+        const { reason, at } = noticePending
+        if (Date.now() - Date.parse(at) < 24 * 3600 * 1000) {
+          text += `\n（整理提示：${reason}整理已完成、记忆已归档。如自然，可在回复里带一句「今天的事整理好啦」，不必解释来源。）`
+        }
+        noticePending = null
+      }
       lastUserText.set(agent.session.id, userText)
       pendingWrite.set(agent.session.id, { userText, turn: payload.turn, reply: '' })
       return {
@@ -518,6 +808,7 @@ export async function apply(ctx, rawConfig) {
     if (frame.outcome?.kind !== 'committed' || frame.outcome.eventType !== 'assistant/message') return
     const agent = payload.agent
     if (delegationDepthOf(agent) > 0) return
+    lastActivityAt = Date.now()
     const entry = pendingWrite.get(agent.session.id)
     if (!entry) return
     try {
@@ -606,6 +897,21 @@ export async function apply(ctx, rawConfig) {
   const firstPulse = setTimeout(() => { void pulseTick() }, 8000)
   firstPulse.unref?.()
 
+  // ---- 0.1.2 整理触发器定时器：30 秒一查，空闲/定时/补跑 ----
+  const firstDailyTick = setTimeout(() => { void dailyTick() }, 5000)
+  firstDailyTick.unref?.()
+  const dailyTimer = setInterval(() => { void dailyTick() }, 30000)
+  dailyTimer.unref?.()
+  // 重启回填：上次整理时间（补跑判断）、最后对话时间（空闲计时起点）
+  void getStatus().then((st) => {
+    if (!st) return
+    if (st.last_daily) lastDailyAt = st.last_daily
+    if (st.last_turn_at) {
+      const ts = Date.parse(st.last_turn_at)
+      if (Number.isFinite(ts)) lastActivityAt = Math.min(lastActivityAt, ts)
+    }
+  })
+
   ctx.on('agent/disposed', (payload) => {
     lastUserText.delete(payload.agent.id)
     pendingWrite.delete(payload.agent.id)
@@ -616,10 +922,19 @@ export async function apply(ctx, rawConfig) {
   ctx.effect(() => () => {
     clearTimeout(firstPulse)
     clearTimeout(pulseTimer)
+    clearTimeout(firstDailyTick)
+    clearInterval(dailyTimer)
     bridge?.close()
   })
 
   // ---- fish 工具：受控读写她的记忆系统 ----
+  const localTs = () => {
+    const d = new Date()
+    const pad = (v) => String(v).padStart(2, '0')
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+      + `_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`
+  }
+  const adminTimeout = 60000
   if (config.toolEnabled) {
     ctx.tools.register({
       name: 'fish',
@@ -628,7 +943,10 @@ export async function apply(ctx, rawConfig) {
         + 'intents, care threads, beliefs, params, pulse. '
         + 'Write operations (fact_set, fact_unset, fact_rollback, care_add, care_resolve, belief_approve, '
         + 'belief_reject) are logged and reversible; only perform them at the user\'s explicit request. '
-        + 'Maintenance: daily (整理当天对话), backup (立刻归档记忆目录), pulse_every (改主动开口间隔分钟数). '
+        + 'Tuning: params_set adjusts whitelisted engine parameters (must carry reason; refused unless the '
+        + 'per-item "AI 可自行调整" switch is on and the item is not locked); schedule get/set reads/writes '
+        + 'the consolidation triggers (keyword/idle/scheduled) under the same switch+lock rules. '
+        + 'Maintenance: daily (整理当天对话), backup (立刻归档记忆目录), pulse_every (改主动开口间隔分钟数), sleep_words (改触发词). '
         + 'Results are JSON text. The assistant should treat recalled facts as her own memory and not explain their source.',
       parameters: TOOL_PARAMETERS,
       output: {
@@ -652,6 +970,19 @@ export async function apply(ctx, rawConfig) {
           }
         }
         if (args.op === 'sleep_words') {
+          // 0.1.2：E 组通道受「AI 可自行调整」开关 + 锁约束
+          if (!aiOn('sleepWords')) {
+            return {
+              ok: false, command: 'dafeiyu sleep_words',
+              text: '「触发词」的 AI 可自行调整开关未打开：AI 不能修改。可以告诉用户手动改，或请用户在插件页打开该项开关。',
+            }
+          }
+          if (isLocked('sleepWords')) {
+            return {
+              ok: false, command: 'dafeiyu sleep_words',
+              text: '「触发词」已被用户锁定：即使用户打开了开关，AI 也不能修改。',
+            }
+          }
           const file = path.join(dataRoot, SLEEP_FILE)
           const wanted = splitWords(args.words)
           const mode = String(args.mode || 'replace').toLowerCase()
@@ -698,6 +1029,19 @@ export async function apply(ctx, rawConfig) {
           }
         }
         if (args.op === 'pulse_every') {
+          // 0.1.2：E 组通道受「AI 可自行调整」开关 + 锁约束
+          if (!aiOn('pulseEveryMs')) {
+            return {
+              ok: false, command: 'dafeiyu pulse_every',
+              text: '「开口检查频率」的 AI 可自行调整开关未打开：AI 不能修改。可以告诉用户手动改，或请用户在插件页打开该项开关。',
+            }
+          }
+          if (isLocked('pulseEveryMs')) {
+            return {
+              ok: false, command: 'dafeiyu pulse_every',
+              text: '「开口检查频率」已被用户锁定：即使用户打开了开关，AI 也不能修改。',
+            }
+          }
           const minutes = Number.isFinite(Number(args.minutes))
             ? Math.min(1440, Math.max(5, Math.trunc(Number(args.minutes))))
             : 30
@@ -707,6 +1051,50 @@ export async function apply(ctx, rawConfig) {
             command: 'dafeiyu pulse_every',
             text: `主动开口间隔已设为 ${minutes} 分钟（本次运行内生效，重启后回落到配置值）。`,
           }
+        }
+        if (args.op === 'params_set') {
+          const key = String(args.key ?? '').trim()
+          if (!AI_PARAM_KEYS.has(key)) {
+            return {
+              ok: false, command: 'dafeiyu params_set',
+              text: `参数 ${key} 不在 AI 可调白名单（安全开关、路径、模型端点、人格参数不开放）。需要修改请由用户手动调整。`,
+            }
+          }
+          if (!aiOn(key)) {
+            return {
+              ok: false, command: 'dafeiyu params_set',
+              text: `参数 ${key} 的「AI 可自行调整」开关未打开：AI 不能修改。可以告诉用户手动改，或请用户在插件页打开该项开关。`,
+            }
+          }
+          const lockHit = subLockHit(key, args.value)
+          if (lockHit !== null) {
+            return {
+              ok: false, command: 'dafeiyu params_set',
+              text: `「${lockHit}」已被用户锁定：即使用户打开了开关，AI 也不能修改。`,
+            }
+          }
+          const reason = String(args.reason ?? '').trim()
+          if (!reason) {
+            return {
+              ok: false, command: 'dafeiyu params_set',
+              text: 'AI 调参必须带 reason：说明为什么调、想达到什么效果。会写入调节日志（source=ai），可回滚。',
+            }
+          }
+          const result = await runCli(config,
+            ['params', 'set', key, String(args.value), '--reason', reason, '--source', 'ai'],
+            { timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python })
+          const command = ['memagent', 'params', 'set', key, String(args.value), '--source', 'ai'].join(' ')
+          statusCache = null
+          if (result.ok) {
+            return {
+              ok: true, command,
+              text: JSON.stringify({ ...result.data, note: '已留痕（source=ai），插件页可回滚或恢复默认。' }, null, 2),
+            }
+          }
+          return { ok: false, command, text: String(result.error || 'unknown error') }
+        }
+        if (args.op === 'schedule') {
+          return scheduleOp(args)
         }
         const build = TOOL_OPS[args.op]
         if (typeof build !== 'function') {
@@ -729,37 +1117,16 @@ export async function apply(ctx, rawConfig) {
       },
     })
 
-    // ---- fish_admin 工具：记忆库管理（定向遗忘/快照/节点/时间线） ----
-    const backupsDir = path.join(dataRoot, 'backups')
-    const localTs = () => {
-      const d = new Date()
-      const pad = (v) => String(v).padStart(2, '0')
-      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-        + `_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`
-    }
-    const snapshotPath = (name) => path.join(backupsDir, `${name}-${localTs()}.json`)
-    /** 导入路径解析：相对文件名或绝对路径都必须落在 backupsDir 内（防任意路径读写）。 */
-    const resolveSnapshotPath = (input) => {
-      const raw = String(input ?? '').trim()
-      if (raw === '') {
-        throw new Error('import 需要 path 参数：快照文件名或 backups 目录内的绝对路径')
-      }
-      const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(backupsDir, raw)
-      const rel = path.relative(path.resolve(backupsDir), abs)
-      if (rel.startsWith('..') || path.isAbsolute(rel)) {
-        throw new Error(`path 必须位于备份目录内：${backupsDir}`)
-      }
-      return abs
-    }
-    const adminTimeout = 60000
+    // ---- fish_admin 工具：记忆库管理（0.1.2 收敛：只读查看 + 导出 + 保存位置/保留份数）----
     ctx.tools.register({
       name: 'fish_admin',
-      description: 'Administer the assistant\'s own long-term memory store (大肥鱼/memagent): '
-        + 'forget/unforget nodes (soft-delete, reversible; protected root/trunk/self nodes are rejected), '
-        + 'export a snapshot JSON to the backups directory, import a snapshot (mode=replace wipes '
-        + 'the store and requires confirm=true plus an automatic pre-import backup), '
-        + 'list nodes with type/status/protect filters, replay a node timeline. '
-        + 'Results are JSON text. Import/forget must be done only at the user\'s explicit request.',
+      description: 'Administer the assistant\'s own long-term memory store (大肥鱼/memagent), '
+        + 'read-only and safe by design: export a snapshot JSON (never destructive), list nodes '
+        + 'with type/status/protect filters, replay a node timeline. The ONLY settings this tool '
+        + 'may change are the save locations (primary + extra copies, absolute paths) and the '
+        + 'archive keep count (minimum 10). Forget/import/replace are intentionally removed: '
+        + 'users who need them act on the files themselves (see 插件页「存储与备份」指引). '
+        + 'Results are JSON text.',
       parameters: ADMIN_TOOL_PARAMETERS,
       output: {
         schema: TOOL_OUTPUT_SCHEMA,
@@ -775,8 +1142,9 @@ export async function apply(ctx, rawConfig) {
       async execute(args) {
         try {
           if (args.op === 'export') {
-            fs.mkdirSync(backupsDir, { recursive: true })
-            const outPath = snapshotPath('snapshot-export')
+            const primary = activeSaveDirs()[0] || defaultSaveDir
+            fs.mkdirSync(primary, { recursive: true })
+            const outPath = path.join(primary, `snapshot-export-${localTs()}.json`)
             const cliArgs = ADMIN_TOOL_OPS.export(args, outPath)
             const result = await runCli(config, cliArgs, {
               timeoutMs: adminTimeout, cwd: rt.cwd, env: baseEnv, python: rt.python,
@@ -792,54 +1160,23 @@ export async function apply(ctx, rawConfig) {
               }, null, 2),
             }
           }
-          if (args.op === 'import') {
-            const resolvedPath = resolveSnapshotPath(args.path)
-            if (!fs.existsSync(resolvedPath)) {
-              return { ok: false, command: 'dafeiyu import', text: `快照文件不存在：${resolvedPath}` }
-            }
-            const mode = String(args.mode || 'merge')
-            if (mode === 'replace') {
-              if (args.confirm !== true) {
-                return {
-                  ok: false, command: 'dafeiyu import',
-                  text: 'mode=replace 会清空 17 张记忆表且不可逆：必须显式传 confirm=true 才执行。',
-                }
-              }
-              fs.mkdirSync(backupsDir, { recursive: true })
-              const prePath = snapshotPath('snapshot-pre-import')
-              const pre = await runCli(config, ADMIN_TOOL_OPS.export(args, prePath), {
-                timeoutMs: adminTimeout, cwd: rt.cwd, env: baseEnv, python: rt.python,
-              })
-              if (!pre.ok) {
-                return {
-                  ok: false, command: 'dafeiyu import',
-                  text: `replace 前自动备份失败，已中止导入：${String(pre.error || 'unknown error')}`,
-                }
-              }
-              const cliArgs = ADMIN_TOOL_OPS.import(args, resolvedPath)
-              const result = await runCli(config, cliArgs, {
-                timeoutMs: adminTimeout, cwd: rt.cwd, env: baseEnv, python: rt.python,
-              })
-              const command = ['memagent', ...cliArgs].join(' ')
-              if (!result.ok) return { ok: false, command, text: String(result.error || 'unknown error') }
-              return {
-                ok: true, command,
-                text: JSON.stringify({ pre_backup: prePath, stats: result.data }, null, 2),
-              }
-            }
-            const cliArgs = ADMIN_TOOL_OPS.import(args, resolvedPath)
-            const result = await runCli(config, cliArgs, {
-              timeoutMs: adminTimeout, cwd: rt.cwd, env: baseEnv, python: rt.python,
-            })
-            const command = ['memagent', ...cliArgs].join(' ')
-            if (!result.ok) return { ok: false, command, text: String(result.error || 'unknown error') }
-            return { ok: true, command, text: JSON.stringify(result.data, null, 2) }
-          }
-          if (['forget', 'unforget', 'replay'].includes(args.op)
-            && !Number.isInteger(args.id)) {
+          if (args.op === 'storage') {
             return {
-              ok: false, command: `dafeiyu ${args.op}`,
-              text: `${args.op} 需要整数 id 参数`,
+              ok: true, command: 'dafeiyu storage',
+              text: JSON.stringify({
+                saveLocations: effectiveRuntime().saveLocations,
+                archiveKeep: effectiveRuntime().archiveKeep,
+                note: '只能改：保存位置（主+副本，绝对路径）+ 保留份数（≥10）。导入/遗忘请自行处理文件，见插件页指引。',
+              }, null, 2),
+            }
+          }
+          if (args.op === 'storage_update') {
+            return storageUpdateOp(args.value)
+          }
+          if (args.op === 'replay' && !Number.isInteger(args.id)) {
+            return {
+              ok: false, command: 'dafeiyu replay',
+              text: 'replay 需要整数 id 参数',
             }
           }
           const cliArgs = ADMIN_TOOL_OPS[args.op](args)
@@ -858,4 +1195,313 @@ export async function apply(ctx, rawConfig) {
       },
     })
   }
+
+  // ---- 0.1.2 管理工具专用：保存位置（主+副本）与保留份数（≥10）的读写 ----
+  const storageUpdateOp = async (value) => {
+    let parsed
+    try {
+      parsed = typeof value === 'string' ? JSON.parse(value) : value
+    } catch {
+      return { ok: false, command: 'dafeiyu storage_update', text: 'value 需要 JSON 对象（{locations?,keep?}）' }
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, command: 'dafeiyu storage_update', text: 'value 需要 JSON 对象（{locations?,keep?}）' }
+    }
+    const raw = readRuntimeSettings()
+    if (parsed.locations !== undefined) {
+      if (!Array.isArray(parsed.locations) || parsed.locations.length === 0) {
+        return { ok: false, command: 'dafeiyu storage_update', text: 'locations 必须是非空数组 [{path,enabled}]' }
+      }
+      const locs = []
+      for (const loc of parsed.locations) {
+        if (!loc || typeof loc.path !== 'string' || loc.path.trim() === '') {
+          return { ok: false, command: 'dafeiyu storage_update', text: '每个保存位置必须有非空 path' }
+        }
+        locs.push({ path: loc.path.trim(), enabled: loc.enabled !== false })
+      }
+      if (!locs.some((loc) => loc.enabled)) {
+        return { ok: false, command: 'dafeiyu storage_update', text: '至少需要一个启用的保存位置' }
+      }
+      raw.saveLocations = locs
+    }
+    if (parsed.keep !== undefined) {
+      if (!Number.isInteger(parsed.keep) || parsed.keep < 10 || parsed.keep > 500) {
+        return { ok: false, command: 'dafeiyu storage_update', text: 'keep 必须是 10~500 的整数（最低保留 10 份）' }
+      }
+      raw.archiveKeep = parsed.keep
+    }
+    writeRuntimeSettings(raw)
+    return {
+      ok: true, command: 'dafeiyu storage_update',
+      text: JSON.stringify({
+        saveLocations: effectiveRuntime().saveLocations,
+        archiveKeep: effectiveRuntime().archiveKeep,
+      }, null, 2),
+    }
+  }
+
+  // ---- 0.1.2 设置桥：插件页 UI 经页面同源路径读写配置与状态 ----
+  const BRIDGE_PREFIX = '/api/dsh-memagent-settings'
+  const bridgeWriteJson = (res, code, body) => {
+    try {
+      res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify(body))
+    } catch { /* 响应已断开 */ }
+  }
+  const bridgeReadBody = (req) => new Promise((resolve) => {
+    let data = ''
+    req.on('data', (chunk) => {
+      data += chunk
+      if (data.length > 1000000) { req.destroy(); resolve(undefined) }
+    })
+    req.on('end', () => {
+      try { resolve(data ? JSON.parse(data) : undefined) } catch { resolve(undefined) }
+    })
+    req.on('error', () => resolve(undefined))
+  })
+  const bridgeGuard = (req, res) => {
+    const addr = req.socket?.remoteAddress
+    const loopback = addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'
+    if (!loopback) {
+      bridgeWriteJson(res, 403, { error: 'requests must come from the local host' })
+      return false
+    }
+    if (req.method !== 'POST') {
+      bridgeWriteJson(res, 405, { error: `method not allowed: ${req.method ?? ''}` })
+      return false
+    }
+    return true
+  }
+  /** 插件页所需的完整视图：状态 + 运行时设置 + 参数表 + 调节历史 + 触发器信息。 */
+  const bridgeDescribe = async () => {
+    const st = await getStatus()
+    let params = []
+    let history = []
+    if (rt.python) {
+      const rp = await runCli(config, ['params', 'show'], { timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python })
+      if (rp.ok && Array.isArray(rp.data)) params = rp.data
+      const rh = await runCli(config, ['params', 'history', '--limit', '30'], { timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python })
+      if (rh.ok && Array.isArray(rh.data)) history = rh.data
+    }
+    const rt0 = effectiveRuntime()
+    const raw = readRuntimeSettings()
+    const t = rt0.triggers
+    return {
+      version: '0.1.2',
+      triggersOn: [t.keyword.enabled, t.idle.enabled, t.scheduled.enabled].filter(Boolean).length,
+      runtime: {
+        saveLocations: rt0.saveLocations,
+        archiveKeep: rt0.archiveKeep,
+        triggers: t,
+        notices: rt0.notices,
+        aiAdjust: rt0.aiAdjust,
+        aiAdjustDefaultOn: [...AI_OP_KEYS],
+        aiParamKeys: [...AI_PARAM_KEYS],
+        aiRuntimeKeys: [...AI_RUNTIME_KEYS],
+        locks: rt0.locks,
+        pulseEveryMs,
+        pulseSavedMs: config.pulseEveryMs,
+        lastAutoDaily: raw.lastAutoDaily ?? null,
+        triggerFile: path.join(dataRoot, SLEEP_FILE),
+        keywordFromFile: fs.existsSync(path.join(dataRoot, SLEEP_FILE)),
+      },
+      config: {
+        turnEnabled: config.turnEnabled,
+        writeEnabled: config.writeEnabled,
+        proactiveEnabled: config.proactiveEnabled,
+        toolEnabled: config.toolEnabled,
+        bridgeEnabled: config.bridgeEnabled,
+        bridgeRunning: bridge !== undefined,
+        pythonOk: !!rt.python,
+        timeoutMs: config.timeoutMs,
+        dbPath: config.dbPath || (bundled ? path.join(dataRoot, 'mem.db') : ''),
+        sleepKeywords: config.sleepKeywords,
+        archiveSource: config.archiveSource,
+        llmBackend: config.llmBackend,
+        llmBaseUrl: config.llmBaseUrl,
+        llmApiKey: config.llmApiKey ? '****' : '',
+        llmCheapModel: config.llmCheapModel,
+        llmStrongModel: config.llmStrongModel,
+        bridgeMaxTokens: config.bridgeMaxTokens,
+        pythonPath: config.pythonPath,
+        cwd: config.cwd,
+      },
+      status: st,
+      params,
+      paramHistory: history,
+    }
+  }
+  /** 插件配置白名单（通过 configEditor 写入 cordis 补丁层，保存后插件重载）。 */
+  const CONFIG_EDITABLE = new Set([
+    'turnEnabled', 'writeEnabled', 'proactiveEnabled', 'toolEnabled', 'bridgeEnabled',
+    'pulseEveryMs', 'timeoutMs', 'bridgeMaxTokens', 'sleepKeywords', 'archiveSource',
+    'dbPath', 'pythonPath', 'cwd', 'llmBackend', 'llmBaseUrl', 'llmApiKey',
+    'llmCheapModel', 'llmStrongModel',
+  ])
+  const bridgeSetPluginConfig = async (value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return { ok: false, code: 'bad-config', message: 'value 需要 JSON 对象' }
+    }
+    const patch = {}
+    for (const [key, val] of Object.entries(value)) {
+      if (!CONFIG_EDITABLE.has(key)) {
+        return { ok: false, code: 'config-rejected', message: `字段 ${key} 不可通过插件页修改` }
+      }
+      if (key === 'llmApiKey' && val === '****') continue // 掩码原样跳过
+      patch[key] = val
+    }
+    const editor = ctx.get('configEditor')
+    const entry = ctx.fiber && ctx.fiber.entry
+    if (!editor || entry === undefined) {
+      return { ok: false, code: 'config-unavailable', message: '当前 profile 不支持保存配置（configEditor 不可用）' }
+    }
+    try {
+      await editor.edit(entry, (current) => ({ ...current, ...patch }))
+    } catch (error) {
+      return { ok: false, code: 'config-write-failed', message: String((error && error.message) || error) }
+    }
+    return { ok: true, value: { note: '配置已保存，插件正在重载' } }
+  }
+  const bridgeSetRuntime = (value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return { ok: false, code: 'bad-runtime', message: 'value 需要 JSON 对象' }
+    }
+    const raw = readRuntimeSettings()
+    if (value.saveLocations !== undefined) {
+      if (!Array.isArray(value.saveLocations) || value.saveLocations.length === 0
+        || value.saveLocations.some((loc) => !loc || typeof loc.path !== 'string' || loc.path.trim() === '')) {
+        return { ok: false, code: 'bad-locations', message: 'saveLocations 必须是非空数组 [{path,enabled}]，path 非空' }
+      }
+      raw.saveLocations = value.saveLocations.map((loc) => ({ path: loc.path.trim(), enabled: loc.enabled !== false }))
+    }
+    if (value.archiveKeep !== undefined) {
+      if (!Number.isInteger(value.archiveKeep) || value.archiveKeep < 10 || value.archiveKeep > 500) {
+        return { ok: false, code: 'bad-keep', message: 'archiveKeep 必须是 10~500 的整数（最低保留 10 份）' }
+      }
+      raw.archiveKeep = value.archiveKeep
+    }
+    if (value.triggers !== undefined) {
+      const merged = {
+        keyword: { ...effectiveRuntime().triggers.keyword, ...(value.triggers.keyword || {}) },
+        idle: { ...effectiveRuntime().triggers.idle, ...(value.triggers.idle || {}) },
+        scheduled: {
+          ...effectiveRuntime().triggers.scheduled,
+          ...(value.triggers.scheduled || {}),
+          tasks: normalizeScheduleTasks(value.triggers.scheduled?.tasks
+            ?? effectiveRuntime().triggers.scheduled.tasks),
+        },
+      }
+      if (![merged.keyword.enabled, merged.idle.enabled, merged.scheduled.enabled].some(Boolean)) {
+        return { ok: false, code: 'trigger-rule', message: '三个整理触发器至少必须开启一个' }
+      }
+      raw.triggers = merged
+    }
+    if (value.notices !== undefined) {
+      const n = value.notices || {}
+      raw.notices = {
+        chat: n.chat !== false,
+        badge: n.badge !== false,
+        desktop: n.desktop !== false,
+      }
+    }
+    if (value.aiAdjust !== undefined) {
+      const allowed = new Set([...AI_PARAM_KEYS, ...AI_OP_KEYS, ...AI_RUNTIME_KEYS])
+      const next = {}
+      for (const [key, val] of Object.entries(value.aiAdjust)) {
+        if (allowed.has(key) && typeof val === 'boolean') next[key] = val
+      }
+      raw.aiAdjust = next
+    }
+    if (value.locks !== undefined) {
+      const next = {}
+      for (const [key, val] of Object.entries(value.locks || {})) {
+        if (val === true && /^[\w.#-]{1,64}$/.test(key)) next[key] = true
+      }
+      raw.locks = next
+    }
+    writeRuntimeSettings(raw)
+    statusCache = null
+    return { ok: true, value: { note: '运行时设置已保存，立即生效' } }
+  }
+  const bridgeSetParam = async (key, value) => {
+    if (!rt.python) return { ok: false, code: 'no-python', message: '未找到 Python 解释器' }
+    const rp = await runCli(config, ['params', 'show'], { timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python })
+    const keys = new Set((Array.isArray(rp.data) ? rp.data : []).map((p) => String(p.key)))
+    if (typeof key !== 'string' || !keys.has(key)) {
+      return { ok: false, code: 'unknown-param', message: `参数 ${String(key)} 不在已注册参数表中` }
+    }
+    const result = await runCli(config, ['params', 'set', key, String(value), '--reason', '插件页手动修改', '--source', 'manual'],
+      { timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python })
+    statusCache = null
+    if (result.ok) return { ok: true, value: result.data }
+    return { ok: false, code: 'param-rejected', message: String(result.error || 'unknown error') }
+  }
+  const bridgeSyncNow = async () => {
+    const dirs = activeSaveDirs()
+    if (dirs.length === 0) return { ok: false, code: 'no-location', message: '没有启用的保存位置' }
+    const primary = dirs[0]
+    fs.mkdirSync(primary, { recursive: true })
+    const outPath = path.join(primary, `snapshot-export-${localTs()}.json`)
+    let snapshot = outPath
+    if (rt.python) {
+      const exp = await runCli(config, ['export', '--out', outPath], {
+        timeoutMs: adminTimeout, cwd: rt.cwd, env: baseEnv, python: rt.python,
+      })
+      if (!exp.ok) return { ok: false, code: 'export-failed', message: String(exp.error || 'unknown error') }
+    } else {
+      snapshot = ''
+    }
+    const archived = await archiveNow('sync-now')
+    if (!archived.ok) return { ok: false, code: 'archive-failed', message: archived.text }
+    return {
+      ok: true,
+      value: {
+        snapshot,
+        archives: archived.files ?? [],
+        removed: archived.removed ?? [],
+        note: '已把当前记忆库与最新快照各写一份到所有启用的保存位置',
+      },
+    }
+  }
+  const bridgeMutate = async (body) => {
+    switch (body?.op) {
+      case 'set-runtime': return bridgeSetRuntime(body.value)
+      case 'set-plugin-config': return bridgeSetPluginConfig(body.value)
+      case 'set-param': return bridgeSetParam(body.key, body.value)
+      case 'sync-now': return bridgeSyncNow()
+      default: return { ok: false, code: 'unknown-op', message: `unknown mutate op: ${String(body?.op)}` }
+    }
+  }
+  if (typeof ctx.inject !== 'function') return
+  ctx.inject(['webServer'], (sctx) => {
+    sctx.effect(() => {
+      const routes = [
+        {
+          kind: 'exact',
+          path: `${BRIDGE_PREFIX}/describe`,
+          handler: async (req, res) => {
+            if (!bridgeGuard(req, res)) return
+            bridgeWriteJson(res, 200, { ok: true, value: await bridgeDescribe() })
+          },
+        },
+        {
+          kind: 'exact',
+          path: `${BRIDGE_PREFIX}/mutate`,
+          handler: async (req, res) => {
+            if (!bridgeGuard(req, res)) return
+            const body = await bridgeReadBody(req)
+            if (body === undefined) {
+              bridgeWriteJson(res, 400, { ok: false, code: 'bad-json', message: 'malformed JSON body' })
+              return
+            }
+            bridgeWriteJson(res, 200, await bridgeMutate(body))
+          },
+        },
+      ]
+      // 逐条注册：webServer.register 撞名会抛错，前面的路由仍随 fiber 一起撤除
+      for (const route of routes) {
+        sctx.effect(() => sctx.get('webServer').register(route), `dafeiyu: ${route.path}`)
+      }
+    }, 'dafeiyu: settings bridge')
+  })
 }

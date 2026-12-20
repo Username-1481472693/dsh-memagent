@@ -52,12 +52,24 @@ PARAM_SPECS = {
     "goal_dormant_days": {"default": "14", "desc": "低驱目标 N 天未更新转休眠"},
     "goal_dormant_drive": {"default": "0.3", "desc": "转休眠的 drive 上限"},
     "belief_daily_cap": {"default": "1", "desc": "每日信念候选上限（人工审核）"},
+    # ---- 0.1.2：混合检索参数正式注册（此前只被 memory.py 用内联默认读取，
+    #      params show 看不到、无范围校验；现在与 UI / AI 调参白名单对齐）----
+    "recall_limit_max": {"default": "8", "desc": "每轮召回总条数上限（含当日对话席位）"},
+    "recall_turn_slots": {
+        "default": json.dumps({"low": 1, "med": 2, "high": 3, "default": 2},
+                              ensure_ascii=False),
+        "desc": "当日原始对话固定席位(JSON)：low/med/high/default 各 0~10"},
+    "rrf_k": {"default": "60", "desc": "RRF 平滑常数（调大→名次差距影响变小）"},
+    "rrf_w_lex": {"default": "0.5", "desc": "词面通道权重（0~1）"},
+    "rrf_w_value": {"default": "0.5", "desc": "价值通道权重（0~1）"},
+    "bm25_k1": {"default": "1.2", "desc": "BM25 词频饱和速度"},
+    "bm25_b": {"default": "0.75", "desc": "BM25 文档长度归一（0~1）"},
 }
 
 VALID_SOURCES = ("manual", "ai")
 
 # 需要合法 JSON（对象）的参数键 / 需要数值的参数键（写入前校验，防脏值入库）
-_JSON_PARAM_KEYS = ("modulate_map", "seed")
+_JSON_PARAM_KEYS = ("modulate_map", "seed", "recall_turn_slots")
 _NUMERIC_PARAM_KEYS = ("temp_intent_days", "match_threshold", "cluster_radius",
                        "sleep_decay_factor", "cooldown_minutes",
                        "drive_abandon_days", "inject_char_budget",
@@ -65,7 +77,8 @@ _NUMERIC_PARAM_KEYS = ("temp_intent_days", "match_threshold", "cluster_radius",
                        "pulse_min_gap_minutes", "pulse_daily_cap",
                        "pulse_recent_turn_gate_minutes", "pulse_dedup_days",
                        "backup_keep_days", "goal_dormant_days", "goal_dormant_drive",
-                       "belief_daily_cap")
+                       "belief_daily_cap", "recall_limit_max", "rrf_k",
+                       "rrf_w_lex", "rrf_w_value", "bm25_k1", "bm25_b")
 _TIME_PARAM_KEYS = ("pulse_quiet_start", "pulse_quiet_end")
 # 数值键的合法范围（闭区间）——防止 AI 把冷却调成负数等绕过安全阀
 _NUMERIC_RANGES = {
@@ -87,6 +100,12 @@ _NUMERIC_RANGES = {
     "goal_dormant_days": (1, 365),
     "goal_dormant_drive": (0.0, 1.0),
     "belief_daily_cap": (0, 5),
+    "recall_limit_max": (1, 20),
+    "rrf_k": (1, 1000),
+    "rrf_w_lex": (0.0, 1.0),
+    "rrf_w_value": (0.0, 1.0),
+    "bm25_k1": (0.0, 5.0),
+    "bm25_b": (0.0, 1.0),
 }
 
 
@@ -103,6 +122,21 @@ def _parse_ts(s: str | None) -> datetime | None:
 
 def validate_param_value(key: str, value: str) -> str:
     """校验参数值并返回规范化字符串；非法值抛 ValueError。"""
+    if key == "recall_turn_slots":
+        try:
+            data = json.loads(value)
+        except ValueError:
+            raise ValueError(f"参数 {key} 需要合法 JSON 值") from None
+        if not isinstance(data, dict):
+            raise ValueError(f"参数 {key} 需要 JSON 对象（dict）")
+        for slot in ("low", "med", "high", "default"):
+            if slot in data:
+                v = data[slot]
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise ValueError(f"{key}.{slot} 必须是整数")
+                if not (0 <= v <= 10):
+                    raise ValueError(f"{key}.{slot} 必须在 0~10 之间")
+        return value
     if key in _JSON_PARAM_KEYS:
         try:
             data = json.loads(value)
@@ -272,6 +306,50 @@ def list_params(db_path=DEFAULT_DB) -> list[dict]:
     return [{"key": k, "value": get_param(k, db_path=db_path),
              "default": s["default"], "desc": s["desc"]}
             for k, s in PARAM_SPECS.items()]
+
+
+def status_report(db_path=DEFAULT_DB) -> dict:
+    """只读健康状态（插件页「状态概览」与整理触发器判断用）。
+
+    库未初始化时不抛错：counts 归零、meta 为空。"""
+    conn = db.connect(db_path)
+    try:
+        try:
+            meta = {r["key"]: r["value"] for r in conn.execute(
+                "SELECT key, value FROM meta")}
+        except sqlite3.OperationalError:
+            meta = {}
+        counts = {}
+        for t in ("nodes", "turns", "edges", "hooks", "goals", "identity_facts",
+                  "intents", "care_threads", "reflections"):
+            try:
+                counts[t] = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            except sqlite3.OperationalError:
+                counts[t] = 0
+        today = datetime.now().strftime("%Y-%m-%d")
+        try:
+            turns_today = conn.execute(
+                "SELECT COUNT(*) FROM turns WHERE day=?", (today,)).fetchone()[0]
+            unconsumed_today = conn.execute(
+                "SELECT COUNT(*) FROM turns WHERE day=? AND consumed_at IS NULL",
+                (today,)).fetchone()[0]
+            last_turn = conn.execute(
+                "SELECT timestamp FROM turns ORDER BY id DESC LIMIT 1").fetchone()
+        except sqlite3.OperationalError:
+            turns_today = unconsumed_today = 0
+            last_turn = None
+    finally:
+        conn.close()
+    return {
+        "schema_version": int(meta.get("schema_version", 0) or 0),
+        "index_tf_pending": int(meta.get("index_tf_pending", 0) or 0),
+        "last_daily": meta.get("last_daily"),
+        "counts": counts,
+        "turns_today": turns_today,
+        "unconsumed_today": unconsumed_today,
+        "last_turn_at": last_turn["timestamp"] if last_turn else None,
+        "db_path": str(db_path),
+    }
 
 
 # ----------------------------------------------------------------- 确定性身份事实
