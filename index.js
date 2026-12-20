@@ -1304,6 +1304,9 @@ export async function apply(ctx, rawConfig) {
         lastAutoDaily: raw.lastAutoDaily ?? null,
         triggerFile: path.join(dataRoot, SLEEP_FILE),
         keywordFromFile: fs.existsSync(path.join(dataRoot, SLEEP_FILE)),
+        // 0.1.3：当前真正生效的触发词（文件优先，否则插件配置）——UI 输入框显示这个
+        effectiveSleepKeywords: sleepWords(config, dataRoot),
+        defaultSleepKeywords: splitWords(config.sleepKeywords),
       },
       config: {
         turnEnabled: config.turnEnabled,
@@ -1463,12 +1466,49 @@ export async function apply(ctx, rawConfig) {
       },
     }
   }
+  /** 0.1.3：触发词保存——写 sleep-keywords.txt（文件优先，立即生效），返回生效词表。
+   *  校验：去重、非空、每词 1~20 字、最多 20 个、不含逗号/空白（由 splitWords 切分）。 */
+  const bridgeSetKeywords = (words) => {
+    const list = Array.isArray(words) ? words : splitWords(words)
+    const cleaned = []
+    for (const raw of list) {
+      const word = String(raw ?? '').trim()
+      if (word === '') continue
+      if (word.length > 20) {
+        return { ok: false, code: 'keyword-too-long', message: `触发词「${word.slice(0, 8)}…」太长：每个词最多 20 个字` }
+      }
+      if (!cleaned.includes(word)) cleaned.push(word)
+    }
+    if (cleaned.length === 0) {
+      return { ok: false, code: 'keyword-empty', message: '触发词不能为空：至少保留一个词' }
+    }
+    if (cleaned.length > 20) {
+      return { ok: false, code: 'keyword-too-many', message: '触发词最多 20 个' }
+    }
+    const file = path.join(dataRoot, SLEEP_FILE)
+    const header = [
+      '# 大肥鱼 · 睡觉触发词',
+      '# 说出下面任意一个词，这一轮结束后她会做一次当日整理，并把记忆归档成 zip。',
+      '# 一行一个词，也可以写成「睡觉,晚安」这种逗号分隔。# 开头是注释，随便加。',
+      '# 此文件优先于插件配置里的 sleepKeywords；删掉本文件即恢复插件默认值。',
+      '',
+      '',
+    ].join('\n')
+    try {
+      fs.mkdirSync(dataRoot, { recursive: true })
+      fs.writeFileSync(file, `${header}${cleaned.join('\n')}\n`, 'utf8')
+    } catch (error) {
+      return { ok: false, code: 'keyword-write-failed', message: `写入失败：${String(error)}` }
+    }
+    return { ok: true, value: { words: cleaned, file, note: '已写入 sleep-keywords.txt，立即生效' } }
+  }
   const bridgeMutate = async (body) => {
     switch (body?.op) {
       case 'set-runtime': return bridgeSetRuntime(body.value)
       case 'set-plugin-config': return bridgeSetPluginConfig(body.value)
       case 'set-param': return bridgeSetParam(body.key, body.value)
       case 'sync-now': return bridgeSyncNow()
+      case 'set-keywords': return bridgeSetKeywords(body.value?.words)
       default: return { ok: false, code: 'unknown-op', message: `unknown mutate op: ${String(body?.op)}` }
     }
   }

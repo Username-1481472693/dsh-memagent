@@ -57,6 +57,9 @@ window.__ModuleLoader__.load({
     }
     const zh = () => (navigator.language || 'en').toLowerCase().startsWith('zh')
     const t = (k) => (zh() ? k : (EN[k] ?? k))
+    /** 触发词输入：按逗号/顿号/分号/空格切分（中文逗号也算）。 */
+    const splitKeywordInput = (text) => String(text ?? '').split(/[,，、;；\s]+/u)
+      .map((w) => w.trim()).filter((w) => w !== '')
 
     // ---- 通用控件（只用 --dsw-alias-* token，不 import 宿主组件）----
     function Switch({ checked, onChange, disabled, title }) {
@@ -249,6 +252,21 @@ window.__ModuleLoader__.load({
 
       const discard = () => { setDraft(structuredClone(data)); dirtyRef.current = false; showToast(t('放弃修改')) }
 
+      /** 0.1.3：触发词单独保存——写 sleep-keywords.txt（文件优先、立即生效、不重载插件）。 */
+      const saveKeywords = async () => {
+        if (busy) return
+        const words = draft.runtime.effectiveSleepKeywords || []
+        setBusy(true)
+        const r = await post('mutate', { op: 'set-keywords', value: { words } })
+        setBusy(false)
+        if (r.ok) {
+          showToast('✓ 触发词已保存，立即生效')
+          await load()
+        } else {
+          showToast(`✗ ${r.message || '保存失败'}`, 'err')
+        }
+      }
+
       const save = async () => {
         if (busy) return
         // 至少一个触发器
@@ -348,17 +366,26 @@ window.__ModuleLoader__.load({
         h(Section, { title: t('整理节奏'), sub: '三个触发器 · 可同时开启 · 必须至少开启一个' },
           h(TriggerChannel, {
             title: '① 说触发词整理', extra: h(Badge, { kind: 'brand' }, '既有功能'),
-            desc: '说出「睡觉 / 晚安 / 睡了 / 去睡」任一，本轮聊完自动整理当天的事。',
+            desc: '说出下面任意一个触发词，本轮聊完自动整理当天的事。词表来自 sleep-keywords.txt（文件优先）；逗号/空格分隔，留空表示恢复默认。',
             enabled: draft.runtime.triggers.keyword.enabled,
             onToggle: (v) => setRt((r) => { r.triggers.keyword.enabled = v }),
-            on: (() => { const on = [draft.runtime.triggers.keyword.enabled, draft.runtime.triggers.idle.enabled, draft.runtime.triggers.scheduled.enabled].filter(Boolean).length; return on })() > 0,
           },
             h('input', {
-              className: 'dm-input dm-mono', type: 'text', disabled: true,
-              value: draft.runtime.keywordFromFile ? (draft.config.sleepKeywords || '') : (draft.config.sleepKeywords || ''),
-              title: draft.runtime.keywordFromFile ? '当前由 sleep-keywords.txt 文件接管' : '',
+              className: 'dm-input dm-mono', type: 'text', disabled: busy,
+              value: (draft.runtime.effectiveSleepKeywords || draft.config.sleepKeywords || []).join('，'),
+              placeholder: (draft.runtime.defaultSleepKeywords || ['睡觉', '晚安', '睡了', '去睡']).join('，'),
+              title: '逗号/空格分隔；保存即写入 sleep-keywords.txt，立即生效',
+              onChange: (e) => setRt((r) => { r.effectiveSleepKeywords = splitKeywordInput(e.target.value) }),
             }),
-            draft.runtime.keywordFromFile ? h(Badge, { kind: 'warn' }, '当前生效：sleep-keywords.txt（文件优先）') : null,
+            h('button', {
+              className: 'dm-btn', type: 'button', disabled: busy,
+              onClick: () => void saveKeywords(),
+            }, t('保存')),
+            h('button', {
+              className: 'dm-btn', type: 'button', disabled: busy,
+              onClick: () => setRt((r) => { r.effectiveSleepKeywords = [...(r.defaultSleepKeywords || ['睡觉', '晚安', '睡了', '去睡'])] }),
+            }, t('恢复默认')),
+            h(Badge, { kind: 'warn' }, '当前生效：sleep-keywords.txt（文件优先）'),
             h(AiToggle, {
               checked: draft.runtime.aiAdjust.sleepWords ?? aiDefaultOn('sleepWords', data),
               onChange: (v) => setRt((r) => { r.aiAdjust.sleepWords = v }),
