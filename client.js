@@ -775,10 +775,25 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dm-v' }, '打开「大肥鱼记忆」详情页可查看与修改全部设置。')))
     }
 
+    /** 左侧栏入口图标（无文字小鱼，跟插件图标同风格）。 */
+    function PanelIcon() {
+      return h('svg', { width: 20, height: 20, viewBox: '0 0 24 24', 'aria-hidden': true },
+        h('ellipse', { cx: 12, cy: 11.2, rx: 8.5, ry: 5.2, fill: '#6d85f7' }),
+        h('path', { d: 'M3.5 11.2 Q5 7.6 8.6 8 Q9.6 11.8 9 13.4 Z', fill: '#5c74e6' }),
+        h('circle', { cx: 14.4, cy: 9.9, r: 0.9, fill: '#14171d' }),
+        h('path', { d: 'M8.2 13.2 q2.6 1.4 5.4 0', stroke: '#14171d', strokeWidth: 1.2, fill: 'none', 'stroke-linecap': 'round' }))
+    }
+
+    /** 左侧栏入口点击后打开的主区页面（与插件详情页共用同一张配置卡）。 */
+    function PanelPage() {
+      return h(Root, { view: 'main' })
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
         ctx.effect(mountCss, 'dsh-memagent: ui css')
+        // 插件详情页（bundle 页描述下方 + 行配置页）
         ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
           name: 'plugins.bundle.config',
           key: 'dsh-memagent',
@@ -791,6 +806,17 @@ window.__ModuleLoader__.load({
         }, (slotProps) => (slotProps && slotProps.view === 'summary'
           ? h(Summary)
           : h(Root, { view: 'page' }))))
+        // 左侧栏入口：图标 + 主区配置页（free-search 同款机制）
+        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+          name: 'sidebar.panellist',
+          id: 'dsh-memagent',
+          order: 30,
+          label: () => (zh() ? '大肥鱼记忆' : 'Dafeiyu memory'),
+        }, PanelIcon))
+        ctx.slots.inject('main', () => ctx.slots.register({
+          name: 'main',
+          key: 'dsh-memagent',
+        }, PanelPage))
       },
     }
   },
