@@ -91,15 +91,26 @@ function isFile(abs) {
 }
 
 /**
- * 收集要归档的文件（相对 source 的路径）。
+ * 收集要归档的文件（原始绝对路径 + 归档内的相对路径）。
+ *
+ * 库可以放在数据目录之外（自定义 dbPath，例如放到同步盘）：这时归档内的
+ * 路径退化成按文件名（避免 .. 逃出归档根），但**读取始终用原始绝对路径**，
+ * 不能拿相对路径回拼数据目录——那会读到一个不存在的文件（ENOENT）。
+ *
  * @param source 数据目录
  * @param dbFile 明确指定的库文件（可空；为空则在目录里找 mem.db）
+ * @param extraDirs 额外的快照目录（例如 dbPath 所在目录的 backups/），可为空
+ * @returns {{ abs: string, rel: string }[]} 按 rel 排序
  */
-function collect(source, dbFile) {
-  const rels = new Set()
+function collect(source, dbFile, extraDirs = []) {
+  const entries = new Map() // rel -> abs（同一 rel 只收一次）
+  const add = (abs, rel) => {
+    const clean = rel.split(path.sep).join('/')
+    if (!entries.has(clean)) entries.set(clean, abs)
+  }
   const databases = []
   if (dbFile) {
-    databases.push(dbFile)
+    databases.push(path.resolve(dbFile))
   } else {
     for (const name of fs.readdirSync(source)) {
       if (name === 'mem.db') databases.push(path.join(source, name))
@@ -109,35 +120,42 @@ function collect(source, dbFile) {
     for (const suffix of DB_SIDECARS) {
       const abs = `${database}${suffix}`
       if (!isFile(abs)) continue
-      // 库不在数据目录内时退化成按文件名归档，避免 .. 逃出根
-      const rel = path.relative(source, abs).split(path.sep).join('/')
-      rels.add(rel.startsWith('..') ? path.basename(abs) : rel)
+      const rel = path.relative(source, abs)
+      // 库在数据目录外：归档内用裸文件名；库在数据目录内：保留相对路径
+      add(abs, rel.startsWith('..') || path.isAbsolute(rel) ? path.basename(abs) : rel)
     }
   }
-  const backupDir = path.join(source, 'backups')
-  try {
-    if (fs.statSync(backupDir).isDirectory()) {
-      for (const name of fs.readdirSync(backupDir)) {
-        if (SNAPSHOT_RE.test(name) && isFile(path.join(backupDir, name))) {
-          rels.add(`backups/${name}`)
+  const snapshotDirs = [path.join(source, 'backups'), ...extraDirs.filter(Boolean)]
+  const seenDirs = new Set()
+  for (const backupDir of snapshotDirs) {
+    const resolvedDir = path.resolve(backupDir)
+    if (seenDirs.has(resolvedDir)) continue
+    seenDirs.add(resolvedDir)
+    try {
+      if (!fs.statSync(resolvedDir).isDirectory()) continue
+      for (const name of fs.readdirSync(resolvedDir)) {
+        if (SNAPSHOT_RE.test(name) && isFile(path.join(resolvedDir, name))) {
+          add(path.join(resolvedDir, name), `backups/${name}`)
         }
       }
+    } catch {
+      /* 没有快照目录也算正常 */
     }
-  } catch {
-    /* 没有每日快照目录也算正常 */
   }
-  return [...rels].sort()
+  return [...entries.entries()]
+    .map(([rel, abs]) => ({ abs, rel }))
+    .sort((a, b) => a.rel.localeCompare(b.rel))
 }
 
-/** 把白名单文件复制到临时目录，返回 { root, files }。 */
-function stage(source, rels) {
+/** 把白名单文件复制到临时目录，返回 { root, inner }。读取用原始绝对路径。 */
+function stage(source, entries) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dafeiyu-archive-'))
   const inner = path.join(root, path.basename(source))
   fs.mkdirSync(inner, { recursive: true })
-  for (const rel of rels) {
-    const dest = path.join(inner, rel)
+  for (const entry of entries) {
+    const dest = path.join(inner, entry.rel)
     fs.mkdirSync(path.dirname(dest), { recursive: true })
-    fs.copyFileSync(path.join(source, rel), dest)
+    fs.copyFileSync(entry.abs, dest)
   }
   return { root, inner }
 }
@@ -168,26 +186,28 @@ function prune(directory, keep) {
  *               白名单收集天然避开自身
  * @param options.keep 每个目标位置的保留份数，默认 40（下限 10）
  * @param options.dbFile 明确的库文件路径（config.dbPath），缺省时在 source 里找 mem.db
+ * @param options.extraSnapshotDirs 额外的快照目录（如 dbPath 所在目录的 backups/）
  * @param options.logger 宿主 logger
  * @returns {{ files: {file,removed,entryCount}[], file: string, removed: string[], entryCount: number }}
  */
-export async function archiveFolder(source, outDir, { keep = 40, logger, dbFile } = {}) {
+export async function archiveFolder(source, outDir, { keep = 40, logger, dbFile, extraSnapshotDirs = [] } = {}) {
   const resolvedSource = path.resolve(source)
   if (!fs.existsSync(resolvedSource)) throw new Error(`archive source does not exist: ${resolvedSource}`)
   if (!fs.statSync(resolvedSource).isDirectory()) throw new Error(`archive source is not a directory: ${resolvedSource}`)
   const dirs = (Array.isArray(outDir) ? outDir : [outDir])
+    .filter((dir) => typeof dir === 'string' && dir.trim() !== '')
     .map((dir) => path.resolve(dir))
     .filter((dir) => dir !== resolvedSource)
   if (dirs.length === 0) {
-    throw new Error('archive directory must not be the memory directory itself')
+    throw new Error('no enabled save location（没有启用的保存位置，或保存位置与数据目录相同）')
   }
 
-  const rels = collect(resolvedSource, dbFile ? path.resolve(dbFile) : '')
-  if (rels.length === 0) {
+  const entries = collect(resolvedSource, dbFile ? path.resolve(dbFile) : '', extraSnapshotDirs)
+  if (entries.length === 0) {
     throw new Error(`no memory data found in ${resolvedSource}（需要 mem.db 或 backups/snapshot-*.json）`)
   }
 
-  const staged = stage(resolvedSource, rels)
+  const staged = stage(resolvedSource, entries)
   const files = []
   try {
     for (const resolvedOut of dirs) {
@@ -220,7 +240,7 @@ export async function archiveFolder(source, outDir, { keep = 40, logger, dbFile 
       const removed = prune(resolvedOut, keep)
       files.push({ file, removed, entryCount })
       if (typeof logger?.info === 'function') {
-        logger.info(`[dafeiyu/archive] ${path.basename(file)}（${rels.length} 个记忆文件）`
+        logger.info(`[dafeiyu/archive] ${path.basename(file)}（${entries.length} 个记忆文件）`
           + `${removed.length === 0 ? '' : `，清理 ${removed.length} 份旧归档`}`)
       }
     }

@@ -49,7 +49,7 @@
     "memagent/system.py"
   ],
   "scripts": {
-    "test": "node -e \"const{existsSync}=require('node:fs');if(!existsSync('test')){console.log('test/ 不随发布包分发，跳过；请在源码仓库运行 npm test');process.exit(0)}const{execFileSync}=require('node:child_process');for(const f of ['test/runner.test.mjs','test/plugin.smoke.mjs','test/sleep-words.test.mjs','test/config.test.mjs','test/admin-tool.test.mjs','test/recall.test.mjs','test/migration.test.mjs'])execFileSync(process.execPath,[f],{stdio:'inherit'})\"",
+    "test": "node -e \"const{existsSync}=require('node:fs');if(!existsSync('test')){console.log('test/ 不随发布包分发，跳过；请在源码仓库运行 npm test');process.exit(0)}const{execFileSync}=require('node:child_process');for(const f of ['test/runner.test.mjs','test/plugin.smoke.mjs','test/sleep-words.test.mjs','test/config.test.mjs','test/admin-tool.test.mjs','test/trigger-and-storage.test.mjs','test/recall.test.mjs','test/migration.test.mjs'])execFileSync(process.execPath,[f],{stdio:'inherit'})\"",
     "prepublishOnly": "npm test"
   },
   "repository": {

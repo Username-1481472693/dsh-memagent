@@ -150,6 +150,8 @@ def main(argv=None) -> int:
     ob = sp("outbox")
     ob_sub = ob.add_subparsers(dest="outbox_cmd", required=True)
     nsp(ob_sub, "fetch")
+    ob_retry = nsp(ob_sub, "retry")
+    ob_retry.add_argument("id", type=int)
 
     gl = sp("goal")
     gl_sub = gl.add_subparsers(dest="goal_cmd", required=True)
@@ -473,6 +475,8 @@ def _dispatch(args, dbp) -> int:
         db.init_db(dbp)
         if args.outbox_cmd == "fetch":
             _out(system.fetch_outbox(db_path=dbp))
+        elif args.outbox_cmd == "retry":
+            _out(system.retry_outbox(args.id, db_path=dbp))
     elif args.cmd == "goal":
         db.init_db(dbp)
         if args.goal_cmd == "list":

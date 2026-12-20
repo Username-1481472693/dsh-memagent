@@ -235,7 +235,30 @@ window.__ModuleLoader__.load({
 
       // 注意：useMemo 必须在「加载中」提前 return 之前——hook 数量每轮必须一致
       const dirty = useMemo(() => {
-        try { return JSON.stringify(draft) !== JSON.stringify(data) } catch { return false }
+        try {
+          // 只比较用户可改的部分：运行时设置（去掉只读字段）+ 参数 + 插件配置
+          const pickRt = (r) => {
+            if (!r) return null
+            const c = { ...r }
+            delete c.effectiveSleepKeywords
+            delete c.defaultSleepKeywords
+            delete c.lastDailyAt
+            delete c.lastAutoDaily
+            delete c.pulseEveryMs
+            delete c.pulseSavedMs
+            delete c.aiParamKeys
+            delete c.aiAdjustDefaultOn
+            delete c.aiRuntimeKeys
+            delete c.triggerFile
+            delete c.keywordFromFile
+            delete c.sleepKeywordsSaved
+            return c
+          }
+          return JSON.stringify(pickRt(draft.runtime)) !== JSON.stringify(pickRt(data.runtime))
+            || JSON.stringify(draft.runtime.effectiveSleepKeywords || []) !== JSON.stringify(data.runtime.effectiveSleepKeywords || [])
+            || JSON.stringify(draft.params) !== JSON.stringify(data.params)
+            || JSON.stringify(draft.config) !== JSON.stringify(data.config)
+        } catch { return false }
       }, [draft, data])
 
       if (!data || !draft) {
@@ -260,6 +283,7 @@ window.__ModuleLoader__.load({
         const r = await post('mutate', { op: 'set-keywords', value: { words } })
         setBusy(false)
         if (r.ok) {
+          dirtyRef.current = false
           showToast('✓ 触发词已保存，立即生效')
           await load()
         } else {
@@ -275,10 +299,35 @@ window.__ModuleLoader__.load({
         if (on === 0) { showToast('⚠️ 三个整理触发器至少必须开启一个，最后一个关不掉', 'err'); return }
         setBusy(true)
         const failures = []
-        // 1) 运行时设置（位置/keep/触发器/小提示/aiAdjust/锁）
-        const rtDirty = JSON.stringify(draft.runtime) !== JSON.stringify(data.runtime)
+        // 1) 触发词单独走 sleep-keywords.txt（不重载插件，立即生效）
+        const kwNow = draft.runtime.effectiveSleepKeywords || []
+        const kwOld = data.runtime.effectiveSleepKeywords || []
+        const kwDirty = JSON.stringify(kwNow) !== JSON.stringify(kwOld)
+        if (kwDirty) {
+          const r = await post('mutate', { op: 'set-keywords', value: { words: kwNow } })
+          if (!r.ok) failures.push(`${t('触发词')}：${r.message || t('保存失败')}`)
+        }
+        // 运行时设置（位置/keep/触发器/小提示/aiAdjust/锁）——只比较用户可改的部分
+        const pickRt = (r) => {
+          const c = { ...r }
+          delete c.effectiveSleepKeywords
+          delete c.defaultSleepKeywords
+          delete c.lastDailyAt
+          delete c.lastAutoDaily
+          delete c.pulseEveryMs
+          delete c.pulseSavedMs
+          delete c.aiParamKeys
+          delete c.aiAdjustDefaultOn
+          delete c.aiRuntimeKeys
+          delete c.triggerFile
+          delete c.keywordFromFile
+          delete c.sleepKeywordsSaved
+          delete c.sleepKeywords
+          return c
+        }
+        const rtDirty = JSON.stringify(pickRt(draft.runtime)) !== JSON.stringify(pickRt(data.runtime))
         if (rtDirty) {
-          const r = await post('mutate', { op: 'set-runtime', value: draft.runtime })
+          const r = await post('mutate', { op: 'set-runtime', value: pickRt(draft.runtime) })
           if (!r.ok) failures.push(r.message || t('保存失败'))
         }
         // 2) 引擎参数
@@ -447,7 +496,10 @@ window.__ModuleLoader__.load({
               onClick: () => setRt((r) => { r.triggers.scheduled.tasks.push({ time: '23:30', enabled: true }) }),
             }, `＋ ${t('添加任务')}`),
             h('div', { className: 'dm-hint warn' }, '补跑：错过定时后，下次启动自动补一次'),
-            draft.runtime.triggers.scheduled.catchUp === false ? null : null),
+            h('label', { className: 'dm-check' }, h('input', {
+              type: 'checkbox', checked: !!draft.runtime.triggers.scheduled.catchUp,
+              onChange: (e) => setRt((r) => { r.triggers.scheduled.catchUp = e.target.checked }),
+            }), '错过（DSH 未运行/睡眠）→ 下次启动补跑一次')),
           h('div', { className: 'dm-rule' }, '⚠️ 三个整理触发器至少必须开启一个'),
           h('div', { className: 'dm-hint dm-hint-bold' }, '📣 整理完成后的小提示（默认全开 · 可各自关闭）'),
           h('div', { className: 'dm-notices' },

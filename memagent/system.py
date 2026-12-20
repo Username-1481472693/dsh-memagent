@@ -1317,7 +1317,12 @@ def pulse(db_path=DEFAULT_DB, now: datetime | None = None) -> dict:
 
 
 def fetch_outbox(db_path=DEFAULT_DB) -> dict:
-    """DSH 轮询：取最早一条 pending 开场白并标记 sent；无则返回 empty。"""
+    """DSH 轮询：取最早一条 pending 开场白并标记 sent；无则返回 empty。
+
+    注意：标记 sent 发生在返回之前——调用方（插件 index.js）若唤醒失败，
+    必须调用 retry_outbox(id) 把它放回 pending（0.1.3 接线），否则这条开场白
+    会永久丢失（已 sent 不会再被取）。
+    """
     conn = db.connect(db_path)
     try:
         row = conn.execute(
@@ -1329,6 +1334,19 @@ def fetch_outbox(db_path=DEFAULT_DB) -> dict:
         conn.commit()
         return {"id": row["id"], "content": row["content"],
                 "goal_id": row["goal_id"], "status": "sent"}
+    finally:
+        conn.close()
+
+
+def retry_outbox(outbox_id: int, db_path=DEFAULT_DB) -> dict:
+    """0.1.3：唤醒失败补偿——把已标记 sent 的开场白放回 pending，下次轮询重新取走。"""
+    conn = db.connect(db_path)
+    try:
+        cur = conn.execute(
+            "UPDATE proactive_outbox SET status='pending' WHERE id=? AND status='sent'",
+            (int(outbox_id),))
+        conn.commit()
+        return {"id": int(outbox_id), "requeued": cur.rowcount}
     finally:
         conn.close()
 

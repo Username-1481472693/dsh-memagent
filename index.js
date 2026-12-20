@@ -115,6 +115,91 @@ export const AI_RUNTIME_KEYS = new Set(['idle', 'schedule'])
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
+/** 本地时间戳（无时区，YYYY-MM-DDTHH:MM:SS）——与 Python 的 datetime.now().isoformat()
+ *  口径一致。**不要用 toISOString()**：那是 UTC，凌晨会被 slice 成「前一天」。 */
+export function localStamp(d = new Date()) {
+  const pad = (v) => String(v).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+/** 本地日期（YYYY-MM-DD）。 */
+export function localDate(d = new Date()) {
+  return localStamp(d).slice(0, 10)
+}
+
+/**
+ * 定时任务「到点/错过」判定（纯函数，可单测）。
+ *
+ * 每个启用任务最近一次应触发的时刻：
+ *  - 今天的 h:m 已过 → 今天 h:m；
+ *  - 今天的还没到 → 昨天 h:m（那一刻属于最近一轮；错过它也算错过）。
+ * catchUp=true：最近一次应触发时刻之后还没整理过 → 触发（含跨天补跑：昨天 23:30
+ *   没跑、今天 09:00 才开机，最近一次应触发 = 昨天 23:30，lastDaily 更早 → 补跑）。
+ * catchUp=false：只在到点后的容差窗口（CATCHUP_GRACE_MS）内触发；错过不补。
+ *
+ * @param tasks 归一化后的任务列表 [{time, enabled}]
+ * @param now 当前时间（ms）
+ * @param lastDaily 上次整理时间（ms；未知传 null）
+ * @param catchUp 是否允许补跑
+ * @returns {{ task, dueAt } | null} 命中的任务
+ */
+export const CATCHUP_GRACE_MS = 5 * 60 * 1000
+export function pickDueTask(tasks, now, lastDaily, catchUp) {
+  const nowDate = new Date(now)
+  let best = null
+  for (const task of tasks || []) {
+    if (!task || task.enabled === false || typeof task.time !== 'string' || !TIME_RE.test(task.time)) continue
+    const [h, m] = task.time.split(':').map(Number)
+    const due = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), h, m, 0, 0)
+    const todayDue = due.getTime()
+    const missed = todayDue > now // 今天的还没到
+    if (missed) due.setDate(due.getDate() - 1) // 最近一次应触发是昨天
+    const dueAt = due.getTime()
+    // 首次安装（无任何整理记录）：只认「今天的到点」，不把昨天当成错过而立刻补跑
+    if (missed && (lastDaily === null || lastDaily === undefined)) continue
+    if (!catchUp && now - dueAt > CATCHUP_GRACE_MS) continue // 不补跑：错过就不算
+    if (lastDaily !== null && lastDaily !== undefined && lastDaily >= dueAt) continue // 这个点之后已整理过
+    if (!best || dueAt > best.dueAt) best = { task, dueAt }
+  }
+  return best
+}
+
+/**
+ * 空闲自动整理是否该触发（纯函数，可单测）。
+ * maxOncePerDay=true：当天整理过就不再触发；false：每次空闲达标都可整理（仍受 onlyPending 约束）。
+ */
+export function idleDue(idle, now, lastActivityAt, ranTodayNow) {
+  if (!idle || idle.enabled === false) return false
+  if (idle.maxOncePerDay && ranTodayNow) return false
+  return now - lastActivityAt >= (Number(idle.minutes) || 240) * 60000
+}
+
+/** 保存位置列表校验（bridge 与 fish_admin 同一口径，导出仅为可测试性）。 */
+export function validateSaveLocations(input) {
+  if (!Array.isArray(input) || input.length === 0) {
+    return { ok: false, code: 'bad-locations', message: 'saveLocations 必须是非空数组 [{path,enabled}]，path 非空' }
+  }
+  const locs = []
+  for (const loc of input) {
+    if (!loc || typeof loc.path !== 'string' || loc.path.trim() === '') {
+      return { ok: false, code: 'bad-locations', message: '每个保存位置必须有非空 path' }
+    }
+    locs.push({ path: loc.path.trim(), enabled: loc.enabled !== false })
+  }
+  if (!locs.some((loc) => loc.enabled)) {
+    return { ok: false, code: 'no-enabled-location', message: '至少需要一个启用的保存位置' }
+  }
+  return { ok: true, locs }
+}
+
+/** 解析 meta.last_daily / lastAutoDaily.at 这类「本地裸时间」为 ms；非法返回 null。 */
+export function parseLocalStamp(value) {
+  if (typeof value !== 'string' || value.trim() === '') return null
+  // 只接受无时区的本地裸时间；带 Z/偏移的旧值（0.1.2 写过的 UTC）按 UTC 解析兜底
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? ms : null
+}
+
 /** 定时任务列表归一化：非法时间丢弃；空列表回落到默认 23:30。 */
 export function normalizeScheduleTasks(tasks) {
   const list = Array.isArray(tasks) ? tasks : []
@@ -141,6 +226,9 @@ export function normalizeRuntimeSettings(raw, fallbackDir, fallbackKeep) {
   const saveLocations = locs.length > 0
     ? locs
     : [{ path: String(fallbackDir || ''), enabled: true }]
+  // 0.1.3：至少保留一个启用的保存位置——否则 activeSaveDirs() 为空，所有归档挂掉。
+  // 全禁用时强制把第一个置为启用（读侧兜底，坏状态自愈）。
+  if (!saveLocations.some((loc) => loc.enabled)) saveLocations[0].enabled = true
   const triggers = {
     keyword: { enabled: s.triggers?.keyword?.enabled !== false },
     idle: {
@@ -507,6 +595,7 @@ export async function apply(ctx, rawConfig) {
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
   }
 
+
   // ---- 只读状态缓存（触发器与状态概览共用）----
   let baseEnv = {}
   let statusCache = null
@@ -522,8 +611,7 @@ export async function apply(ctx, rawConfig) {
     return statusCache
   }
 
-  /** 每个根会话最近一次真实用户输入与最后提交的助手回复（回合收尾时成对写回）。 */
-  const lastUserText = new Map()
+  /** 每个根会话待写回的助手回复（回合收尾时成对写回）。 */
   const pendingWrite = new Map()
   /** 本轮用户是否说了「睡觉」：即使没有注入成功，也要在收尾触发 daily。 */
   const sleepPending = new Map()
@@ -567,6 +655,15 @@ export async function apply(ctx, rawConfig) {
   // 明确的库文件：优先 config.dbPath；开发形态下 mem.db 就在归档源里，交给目录探测
   const archiveDb = config.dbPath ? path.resolve(config.dbPath) : ''
   // 0.1.2：多目标归档——主位置 + 副本位置，每个位置独立轮转（archiveKeep ≥10）
+  // 0.1.3：dbPath 在数据目录外时，Python 的每日快照落在 dbPath 所在目录的 backups/，
+  // 这里把它也作为额外快照目录交给 archive.js（否则即使库能归档，快照也收不进去）。
+  const extraSnapshotDirs = []
+  if (archiveDb) {
+    const dbBackups = path.join(path.dirname(archiveDb), 'backups')
+    if (path.resolve(dbBackups) !== path.resolve(path.join(archiveSource, 'backups'))) {
+      extraSnapshotDirs.push(dbBackups)
+    }
+  }
   const archiveNow = async (reason) => {
     try {
       const dirs = activeSaveDirs()
@@ -574,6 +671,7 @@ export async function apply(ctx, rawConfig) {
         keep: effectiveKeep(),
         logger: ctx.logger,
         dbFile: archiveDb,
+        extraSnapshotDirs,
       })
       const files = (result.files || []).map((entry) => entry.file)
       log(ctx, 'info', `记忆已归档（${reason}）：${files.join('；')}`)
@@ -586,25 +684,47 @@ export async function apply(ctx, rawConfig) {
 
   // ---- daily：手动触发词（睡觉）或 fish 工具调用 / 0.1.2 触发器 ----
   let dailyRunning = false
-  let lastDailyAt = null // 内存缓存（meta.last_daily），重启后由 getStatus 回填
-  const ranToday = () => lastDailyAt !== null
-    && String(lastDailyAt).slice(0, 10) === localDateStr()
+  // 0.1.3：lastDailyAt 与 meta.last_daily 统一用**本地裸时间**（YYYY-MM-DDTHH:MM:SS）。
+  // 之前这里写的是 toISOString()（UTC），凌晨时段 slice(0,10) 会变成「前一天」，
+  // ranToday() 永远 false → 定时任务每 30 秒重跑一次 daily。绝不要再改回 UTC。
+  let lastDailyAt = null // 内存缓存（本地裸时间），重启后由 getStatus 回填
+  const lastDailyMs = () => parseLocalStamp(lastDailyAt)
+  const ranToday = () => {
+    const ms = lastDailyMs()
+    return ms !== null && localDate(new Date(ms)) === localDate()
+  }
   let noticePending = null // 整理完成后待注入的会话轻提示
+  let lastDailyFailureAt = 0 // 0.1.3：daily 失败后的退避起点（避免 30 秒一轮猛敲）
+  const DAILY_RETRY_BACKOFF_MS = 5 * 60 * 1000
   const runDaily = async (reason) => {
     if (dailyRunning) return { ok: false, text: '已有整理任务进行中，本次跳过' }
     dailyRunning = true
     const result = await runCli(config, ['daily'], {
       timeoutMs: Math.max(timeoutMs, 240000), cwd: rt.cwd, env: baseEnv, python: rt.python,
     })
-    if (!result.ok) {
+    // 0.1.3：run_daily 在内部异常时返回 {"error": ...} 但 CLI 退出码仍是 0，
+    // 所以不能只看 result.ok——否则失败的一天会被当成「已整理」。
+    const dailyError = result.ok && result.data && result.data.error ? String(result.data.error) : ''
+    if (!result.ok || dailyError) {
       dailyRunning = false
-      log(ctx, 'warn', `daily 失败（${reason}）: ${result.error}`)
-      return { ok: false, text: String(result.error ?? 'unknown error') }
+      lastDailyFailureAt = Date.now()
+      const msg = dailyError || String(result.error ?? 'unknown error')
+      log(ctx, 'warn', `daily 失败（${reason}）: ${msg}`)
+      return { ok: false, text: msg }
     }
     try {
       log(ctx, 'info', `daily 完成（${reason}），开始归档`)
       const archived = await archiveNow(`daily:${reason}`)
-      lastDailyAt = new Date().toISOString()
+      if (!archived.ok) log(ctx, 'warn', `daily 后归档失败（${reason}）: ${archived.text}`)
+      // 0.1.3：以 Python 落库的 meta.last_daily 为准（同一份本地时间口径）；
+      // Python 没写成功时退回本地时间戳，保证 ranToday 不会因缺失而反复触发。
+      statusCache = null // 先作废缓存，确保读到的是本次 daily 写入的 last_daily
+      let stamp = null
+      try {
+        const st = await getStatus()
+        stamp = st && st.last_daily ? st.last_daily : null
+      } catch { /* 状态读取失败不阻断 */ }
+      lastDailyAt = stamp || localStamp()
       // 自动触发（空闲/定时）的整理记录触发来源，供状态徽标显示
       if (reason.startsWith('空闲') || reason.startsWith('定时')) {
         const raw = readRuntimeSettings()
@@ -613,46 +733,41 @@ export async function apply(ctx, rawConfig) {
         noticePending = { reason, at: lastDailyAt }
       }
       statusCache = null // 整理完强制刷新状态缓存
-      return { ok: true, text: JSON.stringify({ daily: result.data, archive: archived.text }) }
+      return { ok: true, text: JSON.stringify({ daily: result.data, archive: archived.text, archiveOk: archived.ok }) }
     } finally {
       dailyRunning = false
     }
   }
 
-  // ---- 0.1.2 整理触发器：空闲 + 定时（多任务）+ 补跑；每天至多一次 ----
+  // ---- 0.1.2 整理触发器：空闲 + 定时（多任务）+ 补跑 ----
   let lastActivityAt = Date.now()
   const dailyTick = async () => {
     try {
       if (dailyRunning) return
+      if (Date.now() - lastDailyFailureAt < DAILY_RETRY_BACKOFF_MS) return // 失败后冷却 5 分钟再试
       const rt0 = effectiveRuntime()
       const t = rt0.triggers
       const onCount = [t.keyword.enabled, t.idle.enabled, t.scheduled.enabled]
         .filter(Boolean).length
       if (onCount === 0) return
       const now = Date.now()
-      // 定时：任一到点且今天未整理过 → 触发（含错过后的补跑：启动后时间已过也算到点）
-      if (t.scheduled.enabled && !ranToday()) {
-        const tasks = (t.scheduled.tasks || []).filter((task) => task.enabled)
-        for (const task of tasks) {
-          const [h, m] = task.time.split(':').map(Number)
-          const at = new Date()
-          at.setHours(h, m, 0, 0)
-          if (now >= at.getTime()) {
-            await runDaily(`定时 ${task.time}`)
-            return
-          }
+      // 定时：任一到点（或错过且允许补跑）且该时刻之后未整理过 → 触发
+      if (t.scheduled.enabled) {
+        const due = pickDueTask(t.scheduled.tasks, now, lastDailyMs(), t.scheduled.catchUp)
+        if (due) {
+          await runDaily(`定时 ${due.task.time}`)
+          return
         }
       }
-      // 空闲：距最后对话 ≥ 阈值；默认要求当天有未整理内容；每天最多一次
-      if (t.idle.enabled && !ranToday()) {
-        if (now - lastActivityAt >= t.idle.minutes * 60000) {
-          let hasPending = true
-          if (t.idle.onlyPending) {
-            const st = await getStatus()
-            hasPending = st ? st.unconsumed_today > 0 : false
-          }
-          if (hasPending) await runDaily('空闲')
+      // 空闲：距最后对话 ≥ 阈值；默认要求当天有未整理内容；
+      // maxOncePerDay=true（默认）时每天最多一次；关掉后每次空闲达标都可整理。
+      if (idleDue(t.idle, now, lastActivityAt, ranToday())) {
+        let hasPending = true
+        if (t.idle.onlyPending) {
+          const st = await getStatus()
+          hasPending = st ? st.unconsumed_today > 0 : false
         }
+        if (hasPending) await runDaily('空闲')
       }
     } catch (error) {
       log(ctx, 'warn', `整理触发器异常: ${String(error)}`)
@@ -757,7 +872,6 @@ export async function apply(ctx, rawConfig) {
       // 她自己发起的消息（主动开口/注入）不当作「用户说了什么」
       const selfSourced = payload.messages.some((m) => m?.source?.kind === SOURCE_KIND)
       if (selfSourced) {
-        lastUserText.delete(agent.session.id)
         pendingWrite.delete(agent.session.id)
         return decision
       }
@@ -785,7 +899,6 @@ export async function apply(ctx, rawConfig) {
         }
         noticePending = null
       }
-      lastUserText.set(agent.session.id, userText)
       pendingWrite.set(agent.session.id, { userText, turn: payload.turn, reply: '' })
       return {
         ...decision,
@@ -848,6 +961,18 @@ export async function apply(ctx, rawConfig) {
   })
 
   // ---- 主动开口：按间隔先跑 pulse 生成开场白，再在空闲根会话里取走 ----
+  /** 0.1.3：唤醒失败时把已标记 sent 的开场白放回 pending（否则永久丢失）。 */
+  const requeueOutbox = async (id) => {
+    if (!Number.isInteger(id)) return
+    try {
+      const r = await runCli(config, ['outbox', 'retry', String(id)], {
+        timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python,
+      })
+      if (!r.ok) log(ctx, 'warn', `主动开口回滚失败（outbox #${id}）: ${r.error}`)
+    } catch (error) {
+      log(ctx, 'warn', `主动开口回滚异常（outbox #${id}）: ${String(error)}`)
+    }
+  }
   const pollOutbox = async (agent) => {
     if (!config.proactiveEnabled) return
     if (agent.status !== 'idle') return
@@ -857,15 +982,16 @@ export async function apply(ctx, rawConfig) {
     })
     if (!result.ok || !result.data || result.data.status !== 'sent') return
     const opener = String(result.data.content || '').trim()
-    if (!opener) return
+    if (!opener) return // 空内容没有可唤醒的东西：不重排，避免每轮反复取到同一条
     const text = `【大肥鱼主动开口】${opener}\n\n把上面这句当作她主动发来的开场白：用她的语气自然接下去（可以顺着说，也可以先聊别的再接上），不要解释这句话的来源。`
     try {
-      agent.followup(createUserMessage({
+      await agent.followup(createUserMessage({
         content: [{ type: 'text', text }],
         source: { kind: SOURCE_KIND, form: 'notice', sections: [{ name: SOURCE_KIND, text }] },
       }))
     } catch (error) {
       log(ctx, 'warn', `主动开口唤醒失败: ${String(error)}`)
+      await requeueOutbox(result.data.id)
     }
   }
 
@@ -913,7 +1039,6 @@ export async function apply(ctx, rawConfig) {
   })
 
   ctx.on('agent/disposed', (payload) => {
-    lastUserText.delete(payload.agent.id)
     pendingWrite.delete(payload.agent.id)
     sleepPending.delete(payload.agent.id)
   })
@@ -1307,6 +1432,8 @@ export async function apply(ctx, rawConfig) {
         // 0.1.3：当前真正生效的触发词（文件优先，否则插件配置）——UI 输入框显示这个
         effectiveSleepKeywords: sleepWords(config, dataRoot),
         defaultSleepKeywords: splitWords(config.sleepKeywords),
+        // 0.1.3：上次整理时间（本地裸时间）——供触发器/状态判断与 UI 显示
+        lastDailyAt,
       },
       config: {
         turnEnabled: config.turnEnabled,
@@ -1371,11 +1498,9 @@ export async function apply(ctx, rawConfig) {
     }
     const raw = readRuntimeSettings()
     if (value.saveLocations !== undefined) {
-      if (!Array.isArray(value.saveLocations) || value.saveLocations.length === 0
-        || value.saveLocations.some((loc) => !loc || typeof loc.path !== 'string' || loc.path.trim() === '')) {
-        return { ok: false, code: 'bad-locations', message: 'saveLocations 必须是非空数组 [{path,enabled}]，path 非空' }
-      }
-      raw.saveLocations = value.saveLocations.map((loc) => ({ path: loc.path.trim(), enabled: loc.enabled !== false }))
+      const v = validateSaveLocations(value.saveLocations)
+      if (!v.ok) return { ok: false, code: v.code, message: v.message }
+      raw.saveLocations = v.locs
     }
     if (value.archiveKeep !== undefined) {
       if (!Number.isInteger(value.archiveKeep) || value.archiveKeep < 10 || value.archiveKeep > 500) {
@@ -1398,6 +1523,12 @@ export async function apply(ctx, rawConfig) {
         return { ok: false, code: 'trigger-rule', message: '三个整理触发器至少必须开启一个' }
       }
       raw.triggers = merged
+    }
+    if (value.sleepKeywords !== undefined) {
+      // 0.1.3：触发词也可随主「保存」一起提交——写 sleep-keywords.txt（文件优先、立即生效）。
+      const r = writeSleepWordsFile(value.sleepKeywords)
+      if (!r.ok) return { ok: false, code: r.code || 'bad-keywords', message: r.message || '触发词不合法' }
+      raw.sleepKeywordsSaved = r.words
     }
     if (value.notices !== undefined) {
       const n = value.notices || {}
@@ -1468,7 +1599,9 @@ export async function apply(ctx, rawConfig) {
   }
   /** 0.1.3：触发词保存——写 sleep-keywords.txt（文件优先，立即生效），返回生效词表。
    *  校验：去重、非空、每词 1~20 字、最多 20 个、不含逗号/空白（由 splitWords 切分）。 */
-  const bridgeSetKeywords = (words) => {
+  /** 0.1.3：触发词落盘（写 sleep-keywords.txt，文件优先、立即生效）。
+   *  校验：非空、每词 ≤20 字、最多 20 个、去重；返回 { ok, words } 或错误。 */
+  const writeSleepWordsFile = (words) => {
     const list = Array.isArray(words) ? words : splitWords(words)
     const cleaned = []
     for (const raw of list) {
@@ -1500,7 +1633,12 @@ export async function apply(ctx, rawConfig) {
     } catch (error) {
       return { ok: false, code: 'keyword-write-failed', message: `写入失败：${String(error)}` }
     }
-    return { ok: true, value: { words: cleaned, file, note: '已写入 sleep-keywords.txt，立即生效' } }
+    return { ok: true, words: cleaned, file }
+  }
+  const bridgeSetKeywords = (words) => {
+    const r = writeSleepWordsFile(words)
+    if (!r.ok) return r
+    return { ok: true, value: { words: r.words, file: r.file, note: '已写入 sleep-keywords.txt，立即生效' } }
   }
   const bridgeMutate = async (body) => {
     switch (body?.op) {
