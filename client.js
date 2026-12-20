@@ -230,6 +230,11 @@ window.__ModuleLoader__.load({
         showToast._t = setTimeout(() => setToast(null), 2600)
       }
 
+      // 注意：useMemo 必须在「加载中」提前 return 之前——hook 数量每轮必须一致
+      const dirty = useMemo(() => {
+        try { return JSON.stringify(draft) !== JSON.stringify(data) } catch { return false }
+      }, [draft, data])
+
       if (!data || !draft) {
         return h('div', { className: 'dm-page dm-loading' },
           h('p', null, error ? `${t('加载失败')}：${error} ` : t('正在加载')),
@@ -241,10 +246,6 @@ window.__ModuleLoader__.load({
       const setRt = (fn) => set((d) => { fn(d.runtime) })
       const setParam = (key, val) => set((d) => { d.params = d.params.map((p) => (p.key === key ? { ...p, value: String(val) } : p)) })
       const paramVal = (key) => (draft.params.find((p) => p.key === key)?.value ?? '')
-
-      const dirty = useMemo(() => {
-        try { return JSON.stringify(draft) !== JSON.stringify(data) } catch { return false }
-      }, [draft, data])
 
       const discard = () => { setDraft(structuredClone(data)); dirtyRef.current = false; showToast(t('放弃修改')) }
 
