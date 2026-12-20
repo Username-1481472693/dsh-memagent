@@ -683,7 +683,8 @@ window.__ModuleLoader__.load({
 
     // ---- 样式（只引用 --dsw-alias-* token，控件全部自绘）----
     const CSS = `
-.dm-page{max-width:860px;margin:0 auto;padding:12px 16px 64px;font-size:14px;line-height:1.6}
+.dm-scroll{height:100%;min-height:0;overflow-y:auto;overflow-x:hidden;box-sizing:border-box;scrollbar-gutter:stable;-webkit-overflow-scrolling:touch}
+.dm-page{max-width:860px;width:100%;margin:0 auto;padding:12px 16px 64px;font-size:14px;line-height:1.6;box-sizing:border-box}
 .dm-page.dm-loading{padding:32px;text-align:center;color:var(--dsw-alias-label-secondary)}
 .dm-card{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;margin-top:12px;overflow:hidden}
 .dm-card-head{display:flex;align-items:center;gap:10px;padding:12px 16px;cursor:pointer;user-select:none}
@@ -784,9 +785,10 @@ window.__ModuleLoader__.load({
         h('path', { d: 'M8.2 13.2 q2.6 1.4 5.4 0', stroke: '#14171d', strokeWidth: 1.2, fill: 'none', 'stroke-linecap': 'round' }))
     }
 
-    /** 左侧栏入口点击后打开的主区页面（配置卡只放这里）。 */
+    /** 左侧栏入口点击后打开的主区页面（配置卡只放这里）。
+     *  main 槽位给的是固定高度区域，必须自带滚动容器（free-search 同款做法）。 */
     function PanelPage() {
-      return h(Root, { view: 'main' })
+      return h('div', { className: 'dm-scroll' }, h(Root, { view: 'main' }))
     }
 
     return {
