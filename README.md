@@ -35,11 +35,13 @@
 
 ## 安装
 
+尚未发布到 npm，请直接从 GitHub 源码安装：
+
 ```sh
-dsh plugin --profile <你的profile> add dsh-memagent
+dsh plugin --profile <你的profile> add github:Username-1481472693/dsh-memagent
 ```
 
-桌面端在 **Plugins → Add plugin** 里填 `dsh-memagent`，重启 DSH。
+桌面端的 profile 由应用自己的插件管理器管理，请在应用内 **插件** 页操作：使用社区市场 `dshmarket` 时搜索 `dsh-memagent` 即可找到，或按你所装版本的说明添加同一个 GitHub 源。装完重启 DSH。
 
 装完在 Plugins 里能看到 `dafeiyu` 一行就算成功。
 需要 **Python 3.10+**（Windows 上找不到会自动用 DSH 自带的运行时）。
