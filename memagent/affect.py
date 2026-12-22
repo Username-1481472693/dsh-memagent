@@ -114,7 +114,14 @@ def update_affect(valence_delta: float = 0.0, arousal_delta: float = 0.0,
 
 
 def infer_input_emotion(text: str) -> dict:
-    """便宜模型推断输入情绪增量 {valence:-1~1, arousal:0~1}；失败/空兜底 (0,0)。"""
+    """输入情绪推断：规则词典优先，混合信号才问便宜模型。
+
+    0.1.3：此前每轮无条件调一次模型，而绝大多数输入是中性文本——模型对它们的
+    输出也只是 (0, 0.1) 上下的锚定值。现在词典能确定时直接返回（零模型调用、
+    零延迟）；只有正负信号同时出现的歧义文本才走模型。失败/空兜底 (0,0)。"""
+    ruled = _lexicon_emotion(text)
+    if ruled is not None:
+        return ruled
     text = (text or "").strip()
     if not text:
         return {"valence": 0.0, "arousal": 0.0}
@@ -147,6 +154,43 @@ def infer_input_emotion(text: str) -> dict:
         return {"valence": v, "arousal": a}
     except (ValueError, TypeError):
         return {"valence": 0.0, "arousal": 0.0}
+
+
+# --------------------------------------------------------------- 规则词典
+# 0.1.3：情绪推断第一层。覆盖常见口语正/负向词与高唤醒标记；命中即返回，
+# 正负混合（阴阳怪气/悲喜交加）返回 None 交给模型。词表宁缺毋滥：漏词只是
+# 退回旧行为（问模型），误词会直接给出错误情绪。
+_POS_WORDS = ("哈哈", "太好", "开心", "高兴", "喜欢", "真棒", "谢谢", "爱你",
+              "期待", "兴奋", "好玩", "有意思", "不错", "顺利", "成功")
+_NEG_WORDS = ("难受", "难过", "好烦", "烦死", "好累", "累死", "崩溃", "受够",
+              "讨厌", "失望", "焦虑", "压力大", "伤心", "生气", "委屈", "糟糕",
+              "失败", "算了")
+_HIGH_AROUSAL_MARKS = ("！", "!", "？!", "?!")
+
+
+def _lexicon_emotion(text: str) -> dict | None:
+    """词典推断；不确定（正负混合）返回 None。"""
+    text = (text or "").strip()
+    if not text:
+        return {"valence": 0.0, "arousal": 0.0}
+    pos = sum(1 for w in _POS_WORDS if w in text)
+    neg = sum(1 for w in _NEG_WORDS if w in text)
+    if pos > 0 and neg > 0:
+        return None  # 混合信号：规则不裁决，交给模型
+    excl = 0
+    for mark in _HIGH_AROUSAL_MARKS:
+        excl += text.count(mark)
+    excl = min(excl, 3)
+    if pos == 0 and neg == 0:
+        # 无任何情绪词：中性基线（对齐模型锚定「今天周三」→ (0, 0.1)），
+        # 感叹号只抬唤醒不动效价。
+        return {"valence": 0.0, "arousal": min(1.0, 0.1 + 0.15 * excl)}
+    if pos > 0:
+        valence = min(1.0, 0.3 + 0.15 * pos)
+    else:
+        valence = max(-1.0, -(0.3 + 0.15 * neg))
+    arousal = min(1.0, 0.3 + 0.1 * (pos + neg) + 0.15 * excl)
+    return {"valence": valence, "arousal": arousal}
 
 
 # --------------------------------------------------------------- 情绪→注意力

@@ -1,9 +1,10 @@
 /**
  * dsh-memagent 插件页可视化配置 UI（0.1.2）
  *
- * 挂在两个槽位：
- *  - plugins.bundle.config（key = 包名 dsh-memagent）→ 包详情页描述下方
- *  - plugins.row.config（key = dsh-memagent#dafeiyu）→ 行配置页
+ * 挂两个槽位：
+ *  - sidebar.panellist（id = dsh-memagent）→ 左侧栏「大肥鱼记忆」入口
+ *  - main（key = dsh-memagent）→ 主区配置页
+ * 插件详情页不再挂配置卡，只展示 meta.detail 特性图与组件列表。
  * 配置读写走自建 bridge（页面同源路径 api/dsh-memagent-settings），
  * 不依赖 dsh-web-ui、不 require 任何 @deepseek-ai/dsh-client-ui-* 包。
  */
@@ -26,7 +27,13 @@ window.__ModuleLoader__.load({
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(body || {}),
         })
-        return r.json()
+        const data = await r.json()
+        // 桥的鉴权/守卫错误是 {error}，业务错误是 {ok:false,code,message}；
+        // 统一成 {ok:false,code,message}，调用方不用猜形状。
+        if (data && data.ok === undefined && data.error) {
+          return { ok: false, code: 'bridge-' + r.status, message: String(data.error) }
+        }
+        return data
       } catch (error) {
         return { ok: false, code: 'network', message: String(error) }
       }
@@ -194,14 +201,36 @@ window.__ModuleLoader__.load({
       const [toast, setToast] = useState(null)
       const [busy, setBusy] = useState(false)
       const dirtyRef = useRef(false)
-      const seenAutoRef = useRef(null)
+      // 0.1.2：undefined 表示「还没见过第一份 describe」。首次加载只记录当前
+      // lastAutoDaily.at，不对旧记录弹桌面通知；之后只有出现新 at 才弹。
+      const seenAutoRef = useRef(undefined)
 
+      // 0.1.2：轮询不能悄悄冲掉用户没保存的编辑，也不能让页面上的只读状态过期。
+      // 无未保存修改时整份刷新；有草稿时只刷新「只读状态」字段（status /
+      // dataVersions / lastAutoDaily / lastDailyAt），其余保留用户草稿。
+      // 保存时 runtime 带 baseRev 做乐观并发检查，冲突由服务端拒绝而不是覆盖。
       const load = useCallback(async () => {
         try {
           const r = await post('describe')
           if (r.ok) {
-            setData(r.value)
-            if (!dirtyRef.current) setDraft(structuredClone(r.value))
+            const next = r.value
+            if (!dirtyRef.current) {
+              setData(next)
+              setDraft(structuredClone(next))
+            } else {
+              setData(next)
+              setDraft((prev) => {
+                if (!prev) return structuredClone(next)
+                const merged = structuredClone(prev)
+                merged.status = structuredClone(next.status)
+                merged.dataVersions = structuredClone(next.dataVersions)
+                if (merged.runtime && next.runtime) {
+                  merged.runtime.lastAutoDaily = next.runtime.lastAutoDaily ?? null
+                  merged.runtime.lastDailyAt = next.runtime.lastDailyAt ?? null
+                }
+                return merged
+              })
+            }
             setError('')
           } else {
             setError(r.message || t('加载失败'))
@@ -217,6 +246,10 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!data) return
         const last = data.runtime?.lastAutoDaily
+        if (seenAutoRef.current === undefined) {
+          seenAutoRef.current = last?.at || null
+          return
+        }
         if (!last?.at || !data.runtime?.notices?.desktop) return
         if (seenAutoRef.current === last.at) return
         seenAutoRef.current = last.at
@@ -267,7 +300,9 @@ window.__ModuleLoader__.load({
           error ? h('button', { className: 'dm-btn', onClick: () => { setError(''); void load() } }, t('重试')) : null)
       }
 
-      const set = (fn) => { setDraft((prev) => { const next = structuredClone(prev); fn(next); dirtyRef.current = true; return next }) }
+      // 0.1.2：dirtyRef 必须是同步的——在 setDraft 的 updater 里赋值要等 React
+      // 实际执行渲染才生效，这期间的轮询会以为没有草稿而整份重置 draft。
+      const set = (fn) => { dirtyRef.current = true; setDraft((prev) => { const next = structuredClone(prev); fn(next); return next }) }
       const setCfg = (key, val) => set((d) => { d.config[key] = val })
       const setRt = (fn) => set((d) => { fn(d.runtime) })
       const setParam = (key, val) => set((d) => { d.params = d.params.map((p) => (p.key === key ? { ...p, value: String(val) } : p)) })
@@ -275,7 +310,7 @@ window.__ModuleLoader__.load({
 
       const discard = () => { setDraft(structuredClone(data)); dirtyRef.current = false; showToast(t('放弃修改')) }
 
-      /** 0.1.3：触发词单独保存——写 sleep-keywords.txt（文件优先、立即生效、不重载插件）。 */
+      /** 0.1.2：触发词单独保存——写 sleep-keywords.txt（文件优先、立即生效、不重载插件）。 */
       const saveKeywords = async () => {
         if (busy) return
         const words = draft.runtime.effectiveSleepKeywords || []
@@ -299,15 +334,11 @@ window.__ModuleLoader__.load({
         if (on === 0) { showToast('⚠️ 三个整理触发器至少必须开启一个，最后一个关不掉', 'err'); return }
         setBusy(true)
         const failures = []
-        // 1) 触发词单独走 sleep-keywords.txt（不重载插件，立即生效）
-        const kwNow = draft.runtime.effectiveSleepKeywords || []
-        const kwOld = data.runtime.effectiveSleepKeywords || []
-        const kwDirty = JSON.stringify(kwNow) !== JSON.stringify(kwOld)
-        if (kwDirty) {
-          const r = await post('mutate', { op: 'set-keywords', value: { words: kwNow } })
-          if (!r.ok) failures.push(`${t('触发词')}：${r.message || t('保存失败')}`)
-        }
-        // 运行时设置（位置/keep/触发器/小提示/aiAdjust/锁）——只比较用户可改的部分
+        // 0.1.2：逐项提交、逐项记账。base 是「服务端已确认的状态」，work 是用户
+        // 想保存的目标。每个 op 成功后立刻把该项写进 base；失败的项留在 work 里，
+        // 下次保存只会重发差异，不会重复写历史或重复触发插件重载。
+        const base = structuredClone(data)
+        const work = structuredClone(draft)
         const pickRt = (r) => {
           const c = { ...r }
           delete c.effectiveSleepKeywords
@@ -325,36 +356,72 @@ window.__ModuleLoader__.load({
           delete c.sleepKeywords
           return c
         }
-        const rtDirty = JSON.stringify(pickRt(draft.runtime)) !== JSON.stringify(pickRt(data.runtime))
-        if (rtDirty) {
-          const r = await post('mutate', { op: 'set-runtime', value: pickRt(draft.runtime) })
-          if (!r.ok) failures.push(r.message || t('保存失败'))
+        try {
+          // 1) 触发词单独走 sleep-keywords.txt（不重载插件，立即生效）
+          const kwNow = work.runtime.effectiveSleepKeywords || []
+          const kwOld = base.runtime.effectiveSleepKeywords || []
+          if (JSON.stringify(kwNow) !== JSON.stringify(kwOld)) {
+            const r = await post('mutate', { op: 'set-keywords', value: { words: kwNow } })
+            if (r.ok) base.runtime.effectiveSleepKeywords = structuredClone(kwNow)
+            else failures.push(`${t('触发词')}：${r.message || t('保存失败')}`)
+          }
+          // 2) 运行时设置（位置/keep/触发器/小提示/aiAdjust/锁）
+          if (JSON.stringify(pickRt(work.runtime)) !== JSON.stringify(pickRt(base.runtime))) {
+            const r = await post('mutate', {
+              op: 'set-runtime', value: pickRt(work.runtime), baseRev: base.settingsRev,
+            })
+          if (r.ok) {
+            // 服务端确认后，把可编辑部分同步进 base，并假定版本号 +1
+            base.runtime = { ...base.runtime, ...structuredClone(pickRt(work.runtime)) }
+            base.settingsRev = (Number(base.settingsRev) || 0) + 1
+            } else {
+              failures.push(r.code === 'stale-runtime'
+                ? '运行时设置已被其他操作更新：请点「放弃修改」重新加载后再改（已为你保留当前草稿）'
+                : (r.message || t('保存失败')))
+            }
+          }
+          // 3) 引擎参数：每个变更键独立提交
+          for (const p of work.params) {
+            const cur = base.params.find((x) => x.key === p.key)
+            if (!cur || String(cur.value) === String(p.value)) continue
+            const r = await post('mutate', { op: 'set-param', key: p.key, value: p.value })
+            if (r.ok) cur.value = String(p.value)
+            else failures.push(`${pLabel(p.key)}: ${r.message || ''}`)
+          }
+          // 4) 插件配置（最后做：保存会触发插件重载）
+          const cfgDiff = {}
+          for (const [k, v] of Object.entries(work.config)) {
+            if (base.config[k] !== v) cfgDiff[k] = v
+          }
+          let cfgSaved = false
+          if (Object.keys(cfgDiff).length > 0) {
+            const r = await post('mutate', { op: 'set-plugin-config', value: cfgDiff })
+            if (r.ok) { base.config = structuredClone(work.config); cfgSaved = true }
+            else failures.push(r.message || t('保存失败'))
+          }
+          // 提交前同步一次 data/draft，让已成功的项不再显得 dirty
+          setData(base)
+          setDraft(structuredClone(work))
+          dirtyRef.current = failures.length > 0
+          if (cfgSaved) dirtyRef.current = false
+        } catch (e) {
+          failures.push(String(e))
+          setData(base)
+          setDraft(structuredClone(work))
+          dirtyRef.current = true
+        } finally {
+          setBusy(false)
         }
-        // 2) 引擎参数
-        const changed = draft.params.filter((p) => {
-          const cur = data.params.find((x) => x.key === p.key)
-          return cur && String(cur.value) !== String(p.value)
-        })
-        for (const p of changed) {
-          const r = await post('mutate', { op: 'set-param', key: p.key, value: p.value })
-          if (!r.ok) failures.push(`${pLabel(p.key)}: ${r.message || ''}`)
-        }
-        // 3) 插件配置（重载）
-        const cfgDiff = {}
-        for (const [k, v] of Object.entries(draft.config)) {
-          if (data.config[k] !== v) cfgDiff[k] = v
-        }
-        let cfgSaved = false
-        if (Object.keys(cfgDiff).length > 0) {
-          const r = await post('mutate', { op: 'set-plugin-config', value: cfgDiff })
-          if (r.ok) cfgSaved = true
-          else failures.push(r.message || t('保存失败'))
-        }
-        setBusy(false)
-        if (failures.length === 0) {
+        // 刷新只读状态（失败时 load 会保留草稿，只合并 status 等只读字段）
+        if (cfgSaved) {
+          // 插件重载后本页的旧数据不再可靠，下一次 describe 直接整份刷新
           dirtyRef.current = false
-          showToast(cfgSaved ? t('已保存插件重载中') : `✓ ${t('已保存')}`)
+          setTimeout(() => { void load() }, 1200)
+        } else {
           await load()
+        }
+        if (failures.length === 0) {
+          showToast(cfgSaved ? t('已保存插件重载中') : `✓ ${t('已保存')}`)
         } else {
           showToast(`✗ ${t('保存失败')}：${failures.join('；')}`, 'err')
         }
@@ -365,8 +432,10 @@ window.__ModuleLoader__.load({
         setBusy(true)
         const r = await post('mutate', { op: 'sync-now' })
         setBusy(false)
-        if (r.ok) showToast(`✓ ${t('已保存')}：${(r.value?.archives?.length ?? 0) + (r.value?.snapshot ? 1 : 0)} 份文件已写入所有保存位置`)
-        else showToast(`✗ ${r.message || t('保存失败')}`, 'err')
+        if (r.ok) {
+          showToast(`✓ ${t('已保存')}：${(r.value?.archives?.length ?? 0) + (r.value?.snapshot ? 1 : 0)} 份文件已写入所有保存位置`)
+          await load()
+        } else showToast(`✗ ${r.message || t('保存失败')}`, 'err')
       }
 
       const status = draft.status || {}
@@ -376,12 +445,15 @@ window.__ModuleLoader__.load({
         h(Section, { title: t('状态概览'), sub: t('只读由插件实时汇报') },
           h('div', { className: 'dm-status-grid' },
             h(StatusChip, { label: t('插件状态'), value: h(Badge, { kind: 'ok' }, `● ${t('运行中')}`) }),
+            h(StatusChip, { label: t('版本'), value: data.version || '—', mono: true }),
             h(StatusChip, { label: t('模型环回桥'), value: h(Badge, { kind: draft.config.bridgeRunning ? 'ok' : 'off' }, draft.config.bridgeRunning ? `● 127.0.0.1 ${t('运行中')}` : `● ${t('未在跑')}`) }),
             h(StatusChip, { label: 'Python', value: h(Badge, { kind: draft.config.pythonOk ? 'ok' : 'off' }, draft.config.pythonOk ? `● ${t('已找到')}` : `● ${t('未找到')}`) }),
             h(StatusChip, { label: t('记忆库'), value: draft.config.dbPath || '—', mono: true }),
             h(StatusChip, { label: t('结构节点今日对话'), value: `v${status.schema_version} · ${status.counts?.nodes ?? 0} 节点 · ${status.turns_today ?? 0} 条` }),
             h(StatusChip, { label: t('上次整理'), value: (() => {
-              const last = draft.runtime.lastAutoDaily
+              // 0.1.2：只读状态取自 data（轮询实时刷新），不再读 draft——旧代码读
+              // draft，有未保存草稿时轮询不刷新 draft，徽标会一直停在旧时间。
+              const last = data.runtime.lastAutoDaily
               const at = last?.at || status.last_daily
               if (!at) return t('从未整理')
               return `${at.slice(0, 16).replace('T', ' ')}${last?.reason ? `（${last.reason}）` : ''}`
@@ -472,28 +544,45 @@ window.__ModuleLoader__.load({
               checked: draft.runtime.aiAdjust.schedule === true,
               onChange: (v) => setRt((r) => { r.aiAdjust.schedule = v }),
             }),
-            draft.runtime.triggers.scheduled.tasks.map((task, i) => h(SubRow, {
+            // 0.1.2：锁挂在任务的稳定 id 上（schedule.<id>），不再按下标——删除/重排
+            // 任务后锁仍跟着原任务；被锁任务的时间/启用/删除按钮禁用，要改先解锁。
+            draft.runtime.triggers.scheduled.tasks.map((task, i) => {
+              const lockKey = `schedule.${task.id}`
+              const locked = !!draft.runtime.locks[lockKey]
+              return h(SubRow, {
+              key: task.id,
               label: `${t('任务')} ${i + 1}`,
-              locked: !!draft.runtime.locks[`schedule.${i}`],
-              onLock: (v) => setRt((r) => { if (v) r.locks[`schedule.${i}`] = true; else delete r.locks[`schedule.${i}`] }),
+              locked,
+              onLock: (v) => setRt((r) => { if (v) r.locks[lockKey] = true; else delete r.locks[lockKey] }),
             },
               h('input', {
-                className: 'dm-input', type: 'time', value: task.time,
+                className: 'dm-input', type: 'time', value: task.time, disabled: locked,
+                title: locked ? '已锁定：先解锁才能改时间' : '',
                 onChange: (e) => setRt((r) => { r.triggers.scheduled.tasks[i].time = e.target.value }),
               }),
               h(Switch, {
                 checked: task.enabled,
                 onChange: (v) => setRt((r) => { r.triggers.scheduled.tasks[i].enabled = v }),
                 title: t('启用'),
+                disabled: locked,
               }),
               h('button', {
-                className: 'dm-btn', type: 'button',
-                onClick: () => setRt((r) => { r.triggers.scheduled.tasks = r.triggers.scheduled.tasks.filter((_, j) => j !== i) }),
+                className: 'dm-btn', type: 'button', disabled: locked,
+                title: locked ? '已锁定：先解锁才能删除' : '',
+                onClick: () => setRt((r) => {
+                  r.triggers.scheduled.tasks = r.triggers.scheduled.tasks.filter((_, j) => j !== i)
+                  delete r.locks[lockKey]
+                }),
               }, t('删除')),
-            )),
+            )}),
             h('button', {
               className: 'dm-btn', type: 'button',
-              onClick: () => setRt((r) => { r.triggers.scheduled.tasks.push({ time: '23:30', enabled: true }) }),
+              onClick: () => setRt((r) => {
+                // 新任务发一个客户端临时 id（服务端 reconcile 会认它并沿用），
+                // 这样刚加的任务马上上锁也能跟着它走。
+                const tmpId = 'n' + Math.random().toString(36).slice(2, 10)
+                r.triggers.scheduled.tasks.push({ id: tmpId, time: '23:30', enabled: true })
+              }),
             }, `＋ ${t('添加任务')}`),
             h('div', { className: 'dm-hint warn' }, '补跑：错过定时后，下次启动自动补一次'),
             h('label', { className: 'dm-check' }, h('input', {
@@ -613,6 +702,15 @@ window.__ModuleLoader__.load({
           ...GROUPS.recall.map((key) => ParamRow({ key, data, draft, setParam, setRt, slots: key === 'recall_turn_slots' })),
           h('div', { className: 'dm-danger' },
             h('b', null, '实现前必须先做：'), '把 7 个检索参数注册进参数表（含范围校验）——已在 0.1.2 完成；范围无效的值保存时会被拒绝。'),
+        ),
+        // ---- 0.1.2：设置来源与生效时机对照（配置 / 运行时 / 引擎参数 / 文件 四套存储）----
+        h(Section, { title: '设置来源与生效时机', sub: '每个值存在哪、什么时候生效 · 对照表', collapsed: true },
+          h('div', { className: 'dm-help' },
+            h('ol', null,
+              h('li', null, h('b', null, '插件配置（cordis 补丁）：'), '常用开关、模型端点、运行环境、', h('code', null, 'pulseEveryMs'), ' 保存值。点「保存」后写回 profile 的补丁层并重载插件才生效。', h('code', null, 'archiveDir'), ' 与 ', h('code', null, 'archiveKeep'), ' 只在没有 settings.json 时作默认保存位置兜底。'),
+              h('li', null, h('b', null, '运行时设置（'), h('code', null, 'dataRoot/settings.json'), h('b', null, '）：'), '整理节奏、保存位置（主+副本）、归档保留份数、小提示、AI 调整开关与锁。保存立即生效、重启不丢；用版本号防止旧草稿覆盖 AI 的修改。'),
+              h('li', null, h('b', null, '引擎参数（SQLite params 表）：'), '主动开口门控、检索调优、记忆机制参数。每次调用时实时读取，保存立即生效；每次修改写 param_history，可回滚。'),
+              h('li', null, h('b', null, '文件/内存特例：'), h('code', null, 'sleep-keywords.txt'), ' 是触发词唯一生效来源（改文件即生效，删文件回落插件配置）；', h('code', null, 'pulse_every'), ' 是 AI 临时改的检查频率（仅本次运行生效，重启回落到保存值）；「立即导出同步」把快照与归档写到所有启用的保存位置。'))),
         ),
         // ---- 记忆机制参数（折叠） ----
         h(Section, { title: t('记忆机制参数'), sub: '进阶 · 每项 AI 开关默认关', collapsed: true },

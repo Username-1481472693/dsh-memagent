@@ -11,12 +11,17 @@
 from __future__ import annotations
 
 import json
+import os
 import random
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import db, llm, memory
 from .db import DEFAULT_DB
+# 0.1.3：超边升级的权威实现在 memory 层（与 hyper_edges / hyper_neighbors 同处）；
+# 这里只具名导入，消除 0.1.2 的两份逐行重复实现（daily 走的就是这一份）。
+from .memory import promote_hyper_edges
 
 # ---- 阶段四默认参数 ----
 HIGH_SIGNIFICANCE_THRESHOLD = 0.6
@@ -38,6 +43,10 @@ DREAM_PAIRS = 2
 DREAM_UNRELATED_THRESHOLD = 0.3
 CLUSTER_DEFAULT_RADIUS = 1
 GOAL_CAP = 10
+# 0.1.2：整个 daily 的墙钟预算（秒）。插件子进程超时 600s，这里留 40s 余量：
+# 预算内任何一次模型调用按剩余时间收紧超时；耗尽 → BudgetExceeded → run_daily
+# 返回 {"error": "daily 在 X 步中断: BudgetExceeded: ..."}，未消费 turn 保留。
+DAILY_BUDGET_SECONDS = 560.0
 GOAL_DRIVE_STEP = 0.05
 
 
@@ -64,6 +73,8 @@ def _clamp01(v) -> float:
 def _cheap_json(prompt: str, default):
     try:
         raw = llm.cheap_call(prompt).strip()
+    except llm.BudgetExceeded:
+        raise  # 0.1.2：daily 墙钟预算耗尽必须让 run_daily 失败，不能静默降级
     except llm.LLMError:
         return default
     if not raw:
@@ -77,6 +88,8 @@ def _cheap_json(prompt: str, default):
 def _cheap_text(prompt: str, default: str = "") -> str:
     try:
         return llm.cheap_call(prompt).strip()
+    except llm.BudgetExceeded:
+        raise
     except llm.LLMError:
         return default
 
@@ -84,6 +97,8 @@ def _cheap_text(prompt: str, default: str = "") -> str:
 def _strong_text(prompt: str, default: str = "") -> str:
     try:
         return llm.strong_call(prompt).strip()
+    except llm.BudgetExceeded:
+        raise
     except llm.LLMError:
         return default
 
@@ -91,6 +106,8 @@ def _strong_text(prompt: str, default: str = "") -> str:
 def _strong_json(prompt: str, default):
     try:
         raw = llm.strong_call(prompt).strip()
+    except llm.BudgetExceeded:
+        raise
     except llm.LLMError:
         return default
     if not raw:
@@ -113,8 +130,29 @@ def _log_event(db_path, node_id: int, event: str, detail: str = "") -> None:
 
 
 # ------------------------------------------------------------------ 步骤1 筛选
+def _turn_text(t: dict) -> str:
+    return t["user_msg"] + (f"\n助手：{t['assistant_msg']}" if t["assistant_msg"] else "")
+
+
+def _filter_one(t: dict) -> dict:
+    """单条筛选（便宜模型）；空/失败默认 keep。批量缺失时的兜底路径。"""
+    prompt = ("判断下面这条对话记录是否值得长期记忆。只输出 JSON，不要解释：\n"
+              '{"action": "keep|discard|merge", "merged": "合并后的内容"}\n'
+              f"记录：{_turn_text(t)}")
+    data = _cheap_json(prompt, {"action": "keep"})
+    action = str(data.get("action", "keep")).strip().lower() \
+        if isinstance(data, dict) else "keep"
+    merged_text = str(data.get("merged") or "").strip() if isinstance(data, dict) else ""
+    return {"action": action, "merged": merged_text}
+
+
 def filter_buffer(day: str | None = None, db_path=DEFAULT_DB) -> dict:
-    """当日未消费 turn → 丢弃/保留/合并（便宜模型逐条判定，空/失败默认 keep）。
+    """当日未消费 turn → 丢弃/保留/合并。
+
+    0.1.3：批量化——整天编号成一张列表只问一次便宜模型（旧实现逐条调用，
+    聊得多的日子这一步是 daily 墙钟预算最大的消耗）。响应里缺编号的条目
+    逐条补问；整批失败则全部逐条（等同旧行为）。任何情况下都不会把一条
+    turn 静默丢掉——拿不到判定的一律 keep。
 
     虚构回合（is_fictional=1，角色扮演）一律跳过——对标 feiyuos adoptedLifeTurn。
     """
@@ -129,19 +167,54 @@ def filter_buffer(day: str | None = None, db_path=DEFAULT_DB) -> dict:
         conn.close()
 
     kept, discarded, merged = [], [], []
-    for t in turns:
-        text = t["user_msg"] + (f"\n助手：{t['assistant_msg']}" if t["assistant_msg"] else "")
-        prompt = ("判断下面这条对话记录是否值得长期记忆。只输出 JSON，不要解释：\n"
-                  '{"action": "keep|discard|merge", "merged": "合并后的内容"}\n'
-                  f"记录：{text}")
-        data = _cheap_json(prompt, {"action": "keep"})
-        action = str(data.get("action", "keep")).strip().lower() \
-            if isinstance(data, dict) else "keep"
+    if not turns:
+        return {"kept": kept, "discarded": discarded, "merged": merged}
+
+    # ---- 一次批量判定 ----
+    listing = "\n".join(f"[{i}] {_turn_text(t)}" for i, t in enumerate(turns))
+    batch_prompt = ("逐条判断下面编号的对话记录是否值得长期记忆。只输出 JSON 数组，"
+                    "不要解释，每项格式：\n"
+                    '{"id": 编号, "action": "keep|discard|merge", "merged": "合并后的内容"}\n'
+                    "每条记录都必须恰好有一项；不值得长期记住的 action=discard；"
+                    "与别的记录讲同一件事的 action=merge 并在 merged 里给出合并后的内容。\n"
+                    f"记录：\n{listing}")
+    verdicts: dict[int, dict] = {}
+    try:
+        raw = llm.cheap_call(batch_prompt).strip()
+    except llm.BudgetExceeded:
+        raise  # daily 墙钟预算耗尽必须让 run_daily 失败，不能静默降级
+    except llm.LLMError:
+        raw = ""
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, list):
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    idx = int(item.get("id"))
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= idx < len(turns):
+                    verdicts[idx] = item
+
+    # ---- 逐条落判定：批量缺失的补问（整批失败 = 全部逐条，等同旧行为）----
+    for i, t in enumerate(turns):
+        if i in verdicts:
+            item = verdicts[i]
+            action = str(item.get("action", "keep")).strip().lower()
+            merged_text = str(item.get("merged") or "").strip()
+        else:
+            single = _filter_one(t)
+            action, merged_text = single["action"], single["merged"]
         if action == "discard":
             discarded.append(t["id"])
         elif action == "merge":
             merged.append({
-                "content": str(data.get("merged") or t["user_msg"]).strip(),
+                "content": merged_text or t["user_msg"],
                 "from_ids": [t["id"]],
             })
         else:
@@ -154,6 +227,13 @@ def _item_text(it) -> str:
     if isinstance(it, dict):
         return str(it.get("content") or it.get("user_msg") or "").strip()
     return str(it)
+
+
+# 0.1.3：抽取输出安全闸。模型返回的数组长度与单条长度都不设防的话，一次跑偏的
+# 抽取能把几十条垃圾条目写进树（还要逐条付写树/合并的开销）。上限之外的条目
+# 直接丢弃并记日志——宁可少，不要脏。
+MAX_EXTRACT_ENTRIES = 20
+MAX_ENTRY_CHARS = 500
 
 
 def extract_entries(items, db_path=DEFAULT_DB) -> list[dict]:
@@ -185,14 +265,21 @@ def extract_entries(items, db_path=DEFAULT_DB) -> list[dict]:
     if not isinstance(data, list):
         return []
     entries = []
+    dropped = 0
     for e in data:
         if not isinstance(e, dict) or not str(e.get("content", "")).strip():
             continue
+        if len(entries) >= MAX_EXTRACT_ENTRIES:
+            dropped += 1
+            continue
+        content = str(e["content"]).strip()
+        if len(content) > MAX_ENTRY_CHARS:
+            content = content[:MAX_ENTRY_CHARS]
         kind = str(e.get("self_kind", "self")).strip().lower()
         if kind not in ("self", "interest"):
             kind = "self"
         entries.append({
-            "content": str(e["content"]).strip(),
+            "content": content,
             "importance": _clamp01(e.get("importance")),
             "emotion_arousal": _clamp01(e.get("emotion_arousal")),
             "confidence": _clamp01(e.get("confidence")),
@@ -200,6 +287,8 @@ def extract_entries(items, db_path=DEFAULT_DB) -> list[dict]:
             "is_self": bool(e.get("is_self", False)),  # 新语义：self/interest 节点
             "self_kind": kind,
         })
+    if dropped:
+        _log_event(db_path, 0, "extract_overflow", f"dropped {dropped} entries")
     return entries
 
 
@@ -314,6 +403,15 @@ def write_tree(entries: list[dict], db_path=DEFAULT_DB) -> dict:
         if e.get("is_self"):
             ntype = e.get("self_kind") if e.get("self_kind") in ("self", "interest") \
                 else "self"
+            # 0.1.2：幂等——daily 重试/重跑时，同类型、同内容的 self/interest 节点
+            # 已存在就不再无条件 add_node（以前每次都新建，重试会堆重复节点）。
+            dup_self = next((n for n in actives
+                             if n["type"] == ntype and n["content"] == content), None)
+            if dup_self is not None:
+                _log_event(db_path, dup_self["id"], "self_dedup",
+                           f"write_tree:{ntype}:{content[:40]}")
+                self_ids.append(dup_self["id"])
+                continue
             nid = memory.add_node(
                 ntype, content, protect_level=1,
                 importance=float(e["importance"]),
@@ -669,11 +767,19 @@ def prune(threshold: float = PRUNE_RETENTION_THRESHOLD,
 
 def dream(pairs: int = DREAM_PAIRS, seed=None, db_path=DEFAULT_DB) -> list[dict]:
     """随机激活：选不相关节点对（规则）→ 便宜模型判关联 → 候选超边/钩子
-    （pending，不自动启用）；负向钩子候选自动启用。"""
+    （pending，不自动启用）；负向钩子候选自动启用。
+
+    0.1.2：幂等——同一对节点 (node_a, node_b, kind) 若已有 pending/approved/auto_enabled
+    候选，则不再重复建边/建钩子/建候选（daily 重试不会堆重复候选）。
+    """
     conn = db.connect(db_path)
     try:
         nodes = [dict(r) for r in conn.execute(
             "SELECT * FROM nodes WHERE status='active'").fetchall()]
+        seen_pairs = {(r["node_a"], r["node_b"], r["kind"]) for r in conn.execute(
+            "SELECT node_a, node_b, kind FROM dream_candidates "
+            "WHERE kind IN ('hyper','hook') AND status IN ('pending','approved','auto_enabled')"
+        ).fetchall()}
     finally:
         conn.close()
     if len(nodes) < 2:
@@ -695,6 +801,11 @@ def dream(pairs: int = DREAM_PAIRS, seed=None, db_path=DEFAULT_DB) -> list[dict]
             continue
         relation = str(data.get("relation", ""))[:200]
         kind = str(data.get("kind", "hyper")).strip().lower()
+        if kind not in ("hyper", "hook"):
+            kind = "hyper"
+        if (a["id"], b["id"], kind) in seen_pairs:
+            continue
+        seen_pairs.add((a["id"], b["id"], kind))
         cand = {"node_a": a["id"], "node_b": b["id"], "relation": relation,
                 "kind": kind, "status": "pending",
                 "edge_id": None, "hook_id": None}
@@ -828,10 +939,20 @@ def _generate_new_goals(material, ts, db_path) -> tuple[list[int], list[int]]:
 def evaluate_goals(now: datetime | None = None, db_path=DEFAULT_DB) -> dict:
     """目标评估与演化：未完成目标 drive+0.05（封顶）→ drive 饱和出口（≥0.95 且
     超 drive_abandon_days 天未更新 → abandoned）→ 强模型判 done →
-    强模型生成 1~2 个新目标（上限 10，超限覆盖 drive 最低者）。"""
+    强模型生成 1~2 个新目标（上限 10，超限覆盖 drive 最低者）。
+
+    0.1.2：幂等——同一天内 evaluate_goals 只做一次（daily 重试/重跑直接返回
+    skipped，不再反复 bump drive、重复调用强模型生成目标）。
+    """
     ts = _now_iso(now)
+    day = _day_of(now or _now())
     conn = db.connect(db_path)
     try:
+        done_mark = conn.execute(
+            "SELECT value FROM meta WHERE key=?", (f"goals_evaluated:{day}",)).fetchone()
+        if done_mark is not None:
+            return {"bumped": 0, "abandoned": [], "dormant": [], "done": [],
+                    "created": [], "overwritten": [], "skipped": True}
         goals = [dict(r) for r in conn.execute(
             "SELECT * FROM goals WHERE status IN ('pending','active')").fetchall()]
         bumped = 0
@@ -879,6 +1000,18 @@ def evaluate_goals(now: datetime | None = None, db_path=DEFAULT_DB) -> dict:
     pending_for_done = [g for g in goals if g["id"] not in abandoned]
     done_ids = _judge_goals_done(pending_for_done, material, ts, db_path)
     created, overwritten = _generate_new_goals(material, ts, db_path)
+    # 0.1.2：标记「今天的评估已做过」——此后同日重跑直接 skipped（幂等）
+    try:
+        conn = db.connect(db_path)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                (f"goals_evaluated:{day}", ts))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 —— 标记失败不影响本次结果
+        pass
     return {"bumped": bumped, "abandoned": abandoned, "dormant": dormant,
             "done": done_ids, "created": created, "overwritten": overwritten}
 
@@ -915,8 +1048,14 @@ def _introspect(now: datetime | None = None, db_path=DEFAULT_DB) -> dict:
     content = _cheap_text(prompt, "").strip()
     if not content:
         return {"id": None, "content": "", "skipped": True}
+    # 0.1.2：幂等——daily 重试/重跑时，内容与最近一条 daily 内省完全相同 → 不重复插入
     conn = db.connect(db_path)
     try:
+        last_daily = conn.execute(
+            "SELECT content FROM reflections WHERE source='daily' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if last_daily is not None and last_daily["content"] == content:
+            return {"id": None, "content": "", "skipped": True}
         cur = conn.execute(
             "INSERT INTO reflections(content, source, metrics_json, created_at) "
             "VALUES (?, 'daily', NULL, ?)",
@@ -1106,6 +1245,20 @@ def run_curiosity(now: datetime | None = None, db_path=DEFAULT_DB) -> dict:
         text = str(q.get("question", "")).strip()
         if not text or any(m in text for m in ("多了解", "深入了解", "提升")):
             continue  # 空泛问题不收入（方案二反例）
+        # 0.1.2：同内容意图去重（pending/injected 中已有同文则不再新增），
+        # 避免 daily 重跑或连续两天产出相同问题时队列堆积。
+        try:
+            _dconn = db.connect(db_path)
+            try:
+                dup = _dconn.execute(
+                    "SELECT 1 FROM intents WHERE content=? "
+                    "AND status IN ('pending','injected') LIMIT 1", (text,)).fetchone()
+            finally:
+                _dconn.close()
+        except Exception:  # noqa: BLE001
+            dup = None
+        if dup is not None:
+            continue
         best = tensions[0]
         best_score = 0.0
         for t in tensions:
@@ -1199,6 +1352,18 @@ def _daily_backup(now: datetime, db_path) -> dict:
                 f.unlink()
                 removed += 1
         except ValueError:
+            # 0.1.2：手动导出（snapshot-export-<ts>.json）与恢复前保险快照
+            # （snapshot-pre-import-<ts>.json）不是每日快照——以前这里 continue
+            # 永不清理，backups 目录单调膨胀。改为按文件修改时间、同样按
+            # backup_keep_days 过期清理（且它们已不再被打进每日归档 zip）。
+            if f.name.startswith(("snapshot-export-", "snapshot-pre-import-")):
+                try:
+                    mtime = datetime.fromtimestamp(f.stat().st_mtime)
+                    if mtime < cutoff:
+                        f.unlink()
+                        removed += 1
+                except OSError:
+                    continue
             continue
     return {"out": str(out), "removed": removed}
 
@@ -1237,18 +1402,220 @@ def _hooks_hygiene(now: datetime | None, db_path) -> dict:
     return {"slept": slept, "judged": judged, "upgraded": upgraded}
 
 
+# ------------------------------------------------------- 0.1.2：daily 步骤级断点
+# daily 不是事务：filter/extract/write_tree 各自提交。中途失败后重跑时，若还是
+# 同一批未消费 turn，就复用已完成的 filter/extract 结果并跳过已写过的条目，
+# 不再重复调用模型、不再重复写树。断点存在 meta['daily_checkpoint'] 的 JSON 里；
+# 成功走到 consume 后清除；turn 集合一旦变化（有新对话进来）自动作废。
+_DAILY_CHECKPOINT_KEY = "daily_checkpoint"
+
+
+def _daily_turn_ids(days: list[str], db_path) -> list[int]:
+    """这批日子里未消费、非虚构的 turn id（升序），用作断点是否仍有效的指纹。"""
+    if not days:
+        return []
+    conn = db.connect(db_path)
+    try:
+        ph = ",".join("?" * len(days))
+        rows = conn.execute(
+            f"SELECT id FROM turns WHERE day IN ({ph}) AND consumed_at IS NULL "
+            f"AND is_fictional=0 ORDER BY id", days).fetchall()
+        return [int(r["id"]) for r in rows]
+    finally:
+        conn.close()
+
+
+def _load_daily_checkpoint(day: str, db_path) -> dict | None:
+    conn = db.connect(db_path)
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key=?",
+                           (_DAILY_CHECKPOINT_KEY,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    try:
+        ck = json.loads(row["value"])
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(ck, dict) or ck.get("day") != day:
+        return None
+    return ck
+
+
+def _save_daily_checkpoint(ck: dict, db_path) -> None:
+    conn = db.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_DAILY_CHECKPOINT_KEY, json.dumps(ck, ensure_ascii=False)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _clear_daily_checkpoint(db_path) -> None:
+    conn = db.connect(db_path)
+    try:
+        conn.execute("DELETE FROM meta WHERE key=?", (_DAILY_CHECKPOINT_KEY,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _entry_key(e: dict) -> str:
+    """断点里标识一条已写入条目的键：内容 + 条目形态（self/interest/根修订/普通）。"""
+    content = str(e.get("content", ""))
+    if e.get("is_self"):
+        kind = str(e.get("self_kind", "self")).strip().lower()
+        return f"self:{kind}:{content}"
+    if e.get("self"):
+        return f"root:{content}"
+    return f"plain:{content}"
+
+
+# ------------------------------------------------------- 0.1.2：跨进程 daily 互斥锁
+# 插件里的 dailyRunning 只保护单个 DSH 进程；两个 DSH 实例/两个 profile 共用同一
+# 个库时，两个 daily 会并发读同一批未消费 turn、各自写树（普通叶节点重复创建）。
+# 这里在 Python 侧加一把「操作系统级非阻塞文件锁」：锁文件放在库旁边
+# （<db>.daily.lock）。进程崩溃/被杀时操作系统会自动释放，不会留下死锁。
+_DAILY_LOCK = None
+
+
+def _acquire_daily_lock(db_path, wait_seconds: float = 0.0) -> bool:
+    """尝试获取跨进程 daily 锁；成功返回 True 并持有到 _release_daily_lock。"""
+    global _DAILY_LOCK
+    lock_file = str(db_path) + ".daily.lock"
+    try:
+        fh = open(lock_file, "a+b")
+    except OSError:
+        return True  # 锁文件不可写（只读介质等）时不阻断 daily
+    # Windows 的 msvcrt.locking 只能锁文件里已存在的字节：空文件先写一个占位字节
+    try:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b" ")
+            fh.flush()
+    except OSError:
+        pass
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _DAILY_LOCK = fh
+            try:
+                fh.seek(0)
+                fh.truncate()
+                fh.write(f"pid={os.getpid()} at={_now_iso()}".encode("utf-8"))
+                fh.flush()
+            except OSError:
+                pass
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+                return False
+            time.sleep(0.1)
+
+
+def _release_daily_lock() -> None:
+    global _DAILY_LOCK
+    fh, _DAILY_LOCK = _DAILY_LOCK, None
+    if fh is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        fh.close()
+    except OSError:
+        pass
+
+
+def daily_lock_held(db_path=DEFAULT_DB) -> bool:
+    """探测：是否已有进程持有该库的跨进程 daily 锁（只瞬间试锁再释放，不持有）。"""
+    lock_file = str(db_path) + ".daily.lock"
+    if not os.path.exists(lock_file):
+        return False
+    for _ in range(5):
+        try:
+            fh = open(lock_file, "r+b")
+        except OSError:
+            return False
+        try:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                return False  # 刚创建、尚未被持有者写入
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return True  # 别人持有
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                return False
+            import fcntl
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            return False
+        except OSError:
+            time.sleep(0.05)  # Windows 上锁文件恰被写入时可能短暂拒绝访问
+        finally:
+            try:
+                fh.close()
+            except OSError:
+                pass
+    return True
+
+
 def run_daily(now: datetime | None = None, db_path=DEFAULT_DB,
-              do_dream: bool = True) -> dict:
+              do_dream: bool = True, budget_seconds: float | None = None,
+              wait_lock_seconds: float = 0.0) -> dict:
     """每日整理主流程。
 
     - 步骤间日期统一走 now；错过的往日未消费 turn 先兜底处理（防数据滞留）。
     - 全部步骤包在统一异常边界内：任一步失败返回 {"error": ..., "step": ...}
-      （JSON 契约不破坏），未消费的 turn 保留，下次 daily 自动重试。
+      （JSON 契约不破坏），未消费的 turn 保留。
+    - 0.1.2 墙钟预算：budget_seconds 给整个 daily 一个总时限（默认 560s，略小于
+      插件子进程的 600s）。每次模型调用按剩余时间收紧超时；剩余不足时抛
+      BudgetExceeded 让 daily 以「预算耗尽」失败——未消费 turn 保留，插件侧
+      当天不再自动重试，等明天（手动触发可重试）。绝不在预算耗尽后把 turn
+      标成已整理。
+    - 0.1.2 幂等：write_tree 的 self/interest、dream 候选、evaluate_goals、
+      内省 在重跑时都不会重复写入/重复调用。
     """
     now = now or _now()
     day = _day_of(now)
     summary: dict = {"now": _now_iso(now)}
     step = "start"
+    # 0.1.2：跨进程互斥。拿不到锁说明另一个 daily 正在跑 → 直接返回 busy，
+    # 不读 turn、不写树、不消费，避免两个进程并发整理同一批对话。
+    if not _acquire_daily_lock(db_path, wait_seconds=wait_lock_seconds):
+        return {"now": _now_iso(now), "busy": True, "step": "lock",
+                "error": "daily 正在另一个进程中运行（跨进程锁被占用），本次跳过"}
+    llm.set_deadline(budget_seconds if budget_seconds is not None else DAILY_BUDGET_SECONDS)
     try:
         # 步骤0 时效检查
         step = "expiry"
@@ -1258,27 +1625,73 @@ def run_daily(now: datetime | None = None, db_path=DEFAULT_DB,
         step = "filter"
         stale_days = _unconsumed_days_before(day, db_path)
         summary["backfilled_days"] = stale_days
-        filtered = {"kept": [], "discarded": [], "merged": []}
-        for d in stale_days + [day]:
-            f = filter_buffer(d, db_path=db_path)
-            for k in filtered:
-                filtered[k].extend(f[k])
+        # 0.1.2：步骤级断点。同一批未消费 turn 重跑时复用已完成的 filter/extract
+        # 结果与已写入的条目；turn 集合变化（有新对话）则断点自动作废。
+        batch = _daily_turn_ids(stale_days + [day], db_path)
+        ck = _load_daily_checkpoint(day, db_path)
+        if ck is not None and ck.get("turn_ids") != batch:
+            _clear_daily_checkpoint(db_path)
+            ck = None
+        resumed_filter = ck is not None and "filtered" in ck
+        if ck is None:
+            ck = {"day": day, "turn_ids": batch}
+        if not resumed_filter:
+            filtered = {"kept": [], "discarded": [], "merged": []}
+            for d in stale_days + [day]:
+                f = filter_buffer(d, db_path=db_path)
+                for k in filtered:
+                    filtered[k].extend(f[k])
+            ck["filtered"] = {
+                "kept": [{"id": t["id"], "user_msg": t["user_msg"]}
+                         for t in filtered["kept"]],
+                "discarded": len(filtered["discarded"]),
+                "merged": filtered["merged"],
+            }
+            _save_daily_checkpoint(ck, db_path)
+        kept = ck["filtered"].get("kept", [])
+        merged = ck["filtered"].get("merged", [])
         summary["filter"] = {
-            "kept": len(filtered["kept"]),
-            "discarded": len(filtered["discarded"]),
-            "merged": len(filtered["merged"]),
+            "kept": len(kept),
+            "discarded": ck["filtered"].get("discarded", 0),
+            "merged": len(merged),
+            "resumed": resumed_filter,
         }
 
         # 步骤2 抽取
         step = "extract"
-        items = [{"content": t["user_msg"]} for t in filtered["kept"]]
-        items += [{"content": m["content"]} for m in filtered["merged"]]
-        entries = extract_entries(items, db_path=db_path)
+        resumed_extract = "entries" in ck
+        if not resumed_extract:
+            items = [{"content": t["user_msg"]} for t in kept]
+            items += [{"content": m["content"]} for m in merged]
+            entries = extract_entries(items, db_path=db_path)
+            ck["entries"] = entries
+            _save_daily_checkpoint(ck, db_path)
+        else:
+            entries = ck["entries"]
         summary["entries"] = len(entries)
+        summary["resumed"] = {"filter": resumed_filter, "extract": resumed_extract}
 
         # 步骤3 写树
         step = "write_tree"
-        summary["write_tree"] = write_tree(entries, db_path=db_path)
+        # 0.1.2：逐条写 + 每条写后落断点。write_tree 内部每条各自提交，中途失败
+        # 时已写的条目在下次重跑被跳过，不会重复 add/merge。
+        # 断点按 (内容, self 标记) 记录：同一段文字若既有客观条目又有自我条目，
+        # 两条都要写，不能被同一个内容键吞掉。
+        written = set(ck.get("written", []))
+        wt = {"created_ids": [], "merged_ids": [], "root_revised": False, "self_ids": []}
+        for e in entries:
+            key = _entry_key(e)
+            if key in written:
+                continue
+            one = write_tree([e], db_path=db_path)
+            wt["created_ids"].extend(one.get("created_ids", []))
+            wt["merged_ids"].extend(one.get("merged_ids", []))
+            wt["self_ids"].extend(one.get("self_ids", []))
+            wt["root_revised"] = wt["root_revised"] or one.get("root_revised", False)
+            written.add(key)
+            ck["written"] = sorted(written)
+            _save_daily_checkpoint(ck, db_path)
+        summary["write_tree"] = wt
 
         # 步骤3.5 种子注入（阶段七）：首次整理无 self/interest 节点时按种子生成
         step = "seed"
@@ -1336,6 +1749,9 @@ def run_daily(now: datetime | None = None, db_path=DEFAULT_DB,
         # 步骤8 随机激活
         step = "dream"
         summary["dream"] = dream(db_path=db_path) if do_dream else []
+        # 步骤8.5 超边升级：被反复印证的 hyper 候选 → active（召回可沿超边扩展）
+        step = "hyper_promote"
+        summary["hyper_promoted"] = promote_hyper_edges(db_path=db_path)
         # 步骤9 目标评估（阶段六：动机引擎，含目标树休眠/挂接）
         step = "goals"
         summary["goals"] = evaluate_goals(now=now, db_path=db_path)
@@ -1359,12 +1775,18 @@ def run_daily(now: datetime | None = None, db_path=DEFAULT_DB,
         keep_days = int(_sys.get_param_int("intent_keep_days", 7, db_path=db_path))
         summary["intents_dropped"] = _sys.drop_stale_intents(days=keep_days,
                                                              db_path=db_path)
+        # 步骤11.6 牵挂被无视降权（0.1.2）：连续多轮主动开口后用户没回应、
+        # 话题也没被提起的牵挂，逐步降低显著度，避免硬提醒到 3 次 resolved。
+        step = "care_ignored"
+        summary["care_decayed"] = _sys.decay_ignored_cares(db_path=db_path)
 
         # 消费标记（全部整理完成后；只标记本次读到的 id）
         step = "consume"
         consumed = 0
         for d in stale_days + [day]:
             consumed += len(memory.consume_buffer(d, db_path=db_path))
+        # 0.1.2：整理成功消费后清除步骤级断点（失败时保留，供下次续跑）
+        _clear_daily_checkpoint(db_path)
         summary["consumed"] = consumed
         # 步骤12 每日快照备份（整理完成后状态）
         step = "backup"
@@ -1382,3 +1804,6 @@ def run_daily(now: datetime | None = None, db_path=DEFAULT_DB,
     except Exception as e:  # noqa: BLE001 —— 每日整理任何环节失败都回 JSON 错误
         return {"now": _now_iso(now), "step": step,
                 "error": f"daily 在 {step} 步中断: {type(e).__name__}: {e}"}
+    finally:
+        llm.set_deadline(None)
+        _release_daily_lock()

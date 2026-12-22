@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from pathlib import Path
 
 SCHEMA_VERSION = 10
@@ -248,8 +249,9 @@ CREATE TABLE IF NOT EXISTS proactive_outbox (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     content    TEXT NOT NULL,
     goal_id    INTEGER,
+    care_id    INTEGER,
     status     TEXT NOT NULL DEFAULT 'pending'
-               CHECK (status IN ('pending','sent','ignored')),
+                CHECK (status IN ('pending','sent','ignored')),
     created_at TEXT NOT NULL
 );
 
@@ -336,6 +338,7 @@ CREATE TABLE IF NOT EXISTS care_threads (
     salience     REAL NOT NULL DEFAULT 0.5,
     expires_at   TEXT,
     prompt_count INTEGER NOT NULL DEFAULT 0,
+    ignored_count INTEGER NOT NULL DEFAULT 0,
     status       TEXT NOT NULL DEFAULT 'active'
                  CHECK (status IN ('active','resolved')),
     goal_id      INTEGER,
@@ -353,6 +356,28 @@ CREATE TABLE IF NOT EXISTS node_index (
     tf       INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (token, node_id)
 ) WITHOUT ROWID;
+
+-- 0.1.2：召回反馈闭环——用户/助手对召回的节点表态（采纳/忽略/纠正），
+-- 采纳会轻微提升 importance，忽略会轻微降权，纠正走版本链留痕。
+CREATE TABLE IF NOT EXISTS recall_feedback (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id    INTEGER NOT NULL,
+    verdict    TEXT NOT NULL CHECK (verdict IN ('adopted','ignored','corrected')),
+    detail     TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rf_node ON recall_feedback(node_id);
+
+-- 0.1.2：快照导入防重——每成功导入一行记录其内容指纹（不含自增 id），
+-- merge 模式下同一行再次导入时直接跳过，避免同一快照重复导入导致数据翻倍。
+CREATE TABLE IF NOT EXISTS import_dedup (
+    table_name TEXT NOT NULL,
+    row_hash   TEXT NOT NULL,
+    new_id     INTEGER,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (table_name, row_hash)
+);
 """
 
 # 旧库补列：阶段一的 hooks 表已存在，CREATE TABLE IF NOT EXISTS 不会加列。
@@ -397,10 +422,30 @@ def _migrate_turns(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_outbox(conn: sqlite3.Connection) -> None:
-    """对标补强：proactive_outbox.content_hash（主动消息内容去重）。"""
+    """对标补强：proactive_outbox.content_hash（主动消息内容去重）。
+
+    0.1.2：增加 rollback_json / rolled_back 两列——pulse 发出开场白时把被改动的
+    目标 drive_level、牵挂 prompt_count/status/resolved_at 的「原值」快照存进
+    rollback_json；唤醒失败调用 retry_outbox 时据此回滚（反复失败不会把牵挂
+    提前推到 3 次 resolved、不会把目标 drive 反复清零）。
+    """
     cols = {row[1] for row in conn.execute("PRAGMA table_info(proactive_outbox)")}
     if "content_hash" not in cols:
         conn.execute("ALTER TABLE proactive_outbox ADD COLUMN content_hash TEXT")
+    if "rollback_json" not in cols:
+        conn.execute("ALTER TABLE proactive_outbox ADD COLUMN rollback_json TEXT")
+    if "rolled_back" not in cols:
+        conn.execute("ALTER TABLE proactive_outbox ADD COLUMN rolled_back INTEGER NOT NULL DEFAULT 0")
+    if "care_id" not in cols:
+        conn.execute("ALTER TABLE proactive_outbox ADD COLUMN care_id INTEGER")
+
+
+def _migrate_care(conn: sqlite3.Connection) -> None:
+    """0.1.2：牵挂账本增加 ignored_count（连续被无视后自动降权，不再硬提醒到 3 次）。"""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(care_threads)")}
+    if "ignored_count" not in cols:
+        conn.execute(
+            "ALTER TABLE care_threads ADD COLUMN ignored_count INTEGER NOT NULL DEFAULT 0")
 
 
 # 阶段六：nodes.type 扩展 self/interest。SQLite 无法修改 CHECK，采用表重建迁移。
@@ -494,7 +539,11 @@ def _migrate_node_index_v10(conn: sqlite3.Connection) -> bool:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(node_index)")}
     if "tf" in cols:
         return False
-    conn.execute("BEGIN")
+    # 0.1.2：可能在 _ensure_schema 的写锁事务里被调用（已有事务），也可能被
+    # 旧调用方单独调用（无事务）——只在自己开的事务里才负责 BEGIN/commit。
+    own_tx = not conn.in_transaction
+    if own_tx:
+        conn.execute("BEGIN")
     try:
         conn.execute("DROP TABLE IF EXISTS node_index_new")
         conn.execute(_NODE_INDEX_TABLE_DDL.replace(
@@ -505,10 +554,12 @@ def _migrate_node_index_v10(conn: sqlite3.Connection) -> bool:
         conn.execute("ALTER TABLE node_index_new RENAME TO node_index")
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('index_tf_pending', '1')")
-        conn.commit()
+        if own_tx:
+            conn.commit()
         return True
     except Exception:
-        conn.rollback()
+        if own_tx:
+            conn.rollback()
         raise
 
 
@@ -555,38 +606,94 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     # DSH turn 与计划任务 daily/pulse 可能并发写同一库：容忍短暂锁
     conn.execute("PRAGMA busy_timeout = 5000")
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'"
-    ).fetchone() is None:
-        _apply_schema(conn)
+    # 0.1.2：schema 初始化改为「串行化 + 完成后才可见」。
+    # 旧实现只看 nodes 表是否存在，然后 executescript(_SCHEMA)（非原子，逐条
+    # 自动提交）——全新库上两个进程同时首次连接时（插件启动时的 status 回填
+    # 与第一轮 turn 很容易撞上），另一个进程看到 nodes 已建就跳过初始化，随后
+    # 报 no such table；或者两个进程同时跑迁移/建索引，报 duplicate column。
+    # 现在：先抢 BEGIN IMMEDIATE 写锁（busy_timeout 内等对方完成），再在锁内
+    # 重新检查；建表/迁移全部在一个事务里完成，commit 之后别的连接才看得到表。
+    _ensure_schema(conn)
     return conn
 
 
-def _apply_schema(conn: sqlite3.Connection) -> None:
-    """在连接上执行幂等建表/迁移（v7/v9 表重建在事务外完成）。"""
-    with conn:
-        conn.execute("PRAGMA journal_mode = WAL")  # 并发读写友好（DSH 多进程）
-        conn.executescript(_SCHEMA)
+def _schema_ready(conn) -> bool:
+    """建库/迁移完成的标记：schema_version 达标，且最后一张表已存在。"""
+    try:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key='schema_version'").fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if row is None or str(row[0]) != str(SCHEMA_VERSION):
+        return False
+    last = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recall_feedback'"
+    ).fetchone()
+    if last is None:
+        return False
+    dedup = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='import_dedup'"
+    ).fetchone()
+    return dedup is not None
+
+
+def _ensure_schema(conn) -> None:
+    """0.1.2：串行、原子的 schema 初始化/迁移（详见 connect 的注释）。"""
+    if _schema_ready(conn):
+        return
+    # 先确保库文件已创建并处于 WAL（并发读写友好；journal_mode 不能在事务里改）
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+    except sqlite3.OperationalError:
+        pass
+    deadline = time.monotonic() + 15.0
+    while True:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            break
+        except sqlite3.OperationalError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+    try:
+        # 拿到写锁后重新检查：可能别的连接刚刚完成了初始化
+        if _schema_ready(conn):
+            conn.rollback()
+            return
+        # executescript 会先隐式 commit 当前事务——所以建表不用它，逐条 execute
+        for stmt in _SCHEMA.split(";"):
+            if stmt.strip():
+                conn.execute(stmt)
         _migrate_hooks(conn)
         _migrate_edges(conn)
         _migrate_nodes(conn)
         _migrate_turns(conn)
         _migrate_outbox(conn)
+        _migrate_care(conn)
         _migrate_node_index_v10(conn)
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
             (str(SCHEMA_VERSION),),
         )
-    # 表重建迁移必须放在事务外（PRAGMA foreign_keys 只能在事务外生效）
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    # 表重建迁移必须在事务外（PRAGMA foreign_keys 只能在事务外生效）
     _migrate_nodes_v7(conn)
     _migrate_goals_v9(conn)
+
+
+def _apply_schema(conn: sqlite3.Connection) -> None:
+    """显式建表/迁移（幂等；供 init_db 调用）。"""
+    _ensure_schema(conn)
 
 
 def init_db(db_path: str | Path) -> bool:
     """幂等建表/迁移（connect 已自动初始化，此函数供显式 init 命令调用）。"""
     conn = connect(db_path)
     try:
-        _apply_schema(conn)
+        _ensure_schema(conn)
     finally:
         conn.close()
     return True

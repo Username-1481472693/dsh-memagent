@@ -10,8 +10,13 @@
  *   或本该保留的每日快照一起漏掉；白名单则始终精确。
  * - 先复制到临时目录再压缩，因此归档目录位于数据目录内部也安全，
  *   不会出现「zip 压 zip 自我膨胀」。
- * - WAL 模式下 mem.db-wal 可能仍持有未落盘的最新事务，必须一并归档，
- *   否则备份出来的是旧数据。
+ * - 0.1.2：不再直接 copy mem.db/-wal/-shm 三件套。WAL 模式下并发写入的
+ *   turn/pulse/fish 可能在我们复制主库与 WAL 之间做 checkpoint，逐文件拷贝
+ *   会得到互相不一致的「旧主库 + 不匹配的 WAL/SHM」，恢复后丢事务甚至损坏。
+ *   改为用 SQLite 在线 backup API（sqlite3.connect(src).backup(dst)）生成一份
+ *   事务一致的独立单文件快照（.backup-tmp），再把它重命名为 mem.db 打包；
+ *   归档里不再带 -wal/-shm。源库若是纯文本/非 SQLite 测试夹具或 backup 失败，
+ *   退回旧的三件套拷贝并在日志里告警。
  * - 只在 daily 成功后（或用户手动 backup）调用，避开写入中途。
  * - 按文件名（时间戳）保留最近 N 份，旧的自动清理。
  * - 0.1.2：支持多目标目录（主位置 + 副本位置），每个位置独立归档、独立轮转。
@@ -20,6 +25,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -77,10 +83,14 @@ function capture(command, args, timeoutMs = 120000) {
   })
 }
 
-// 手动导出 / import replace 前的自动备份（snapshot-export-*.json /
-// snapshot-pre-import-*.json）也进每日归档：统一以 snapshot- 开头即可。
-const SNAPSHOT_RE = /^snapshot-.*\.json$/u
+// 归档只收引擎自己的每日快照 snapshot-YYYY-MM-DD.json。
+// 0.1.2：手动导出 / 立即同步写的 snapshot-export-*.json 是「导出件」，不是记忆备份——
+// 以前 ^snapshot-.*\.json$ 把它们全部收进每次归档，而 Python 的每日快照清理只认
+// snapshot-YYYY-MM-DD.json，导致 backups 目录单调膨胀、每份归档越来越大。
+// 同时每日快照清理也不再对 export 文件做 strptime 失败 continue，见 consolidate._daily_backup。
+const SNAPSHOT_RE = /^snapshot-\d{4}-\d{2}-\d{2}\.json$/u
 const DB_SIDECARS = ['', '-wal', '-shm']
+const SQLITE_MAGIC = 'SQLite format 3\0'
 
 function isFile(abs) {
   try {
@@ -117,11 +127,14 @@ function collect(source, dbFile, extraDirs = []) {
     }
   }
   for (const database of databases) {
+    // 归档内路径：库在数据目录外退化成裸文件名；在目录内保留相对路径
+    const rel0 = path.relative(source, database)
+    const relDb = rel0.startsWith('..') || path.isAbsolute(rel0) ? path.basename(database) : rel0
+    add(database, relDb)
     for (const suffix of DB_SIDECARS) {
       const abs = `${database}${suffix}`
       if (!isFile(abs)) continue
       const rel = path.relative(source, abs)
-      // 库在数据目录外：归档内用裸文件名；库在数据目录内：保留相对路径
       add(abs, rel.startsWith('..') || path.isAbsolute(rel) ? path.basename(abs) : rel)
     }
   }
@@ -147,17 +160,81 @@ function collect(source, dbFile, extraDirs = []) {
     .sort((a, b) => a.rel.localeCompare(b.rel))
 }
 
-/** 把白名单文件复制到临时目录，返回 { root, inner }。读取用原始绝对路径。 */
-function stage(source, entries) {
+/** 源库是否是 SQLite 数据库文件（按文件头判断；测试里的纯文本夹具不是）。 */
+function isSqliteFile(file) {
+  try {
+    const fd = fs.openSync(file, 'r')
+    try {
+      const buf = Buffer.alloc(16)
+      const n = fs.readSync(fd, buf, 0, 16, 0)
+      return n === 16 && buf.toString('latin1') === SQLITE_MAGIC
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 0.1.2：用 SQLite 在线 backup API 把源库复制成一份事务一致的独立单文件。
+ * 通过 Python 子进程执行（插件不引入 sqlite 原生依赖）；读取用只读 URI 打开，
+ * 不会修改源库。backup 在 SQLite 的读事务里完成，与并发写入的 checkpoint
+ * 互不撕裂；输出文件是自包含的（journal_mode=DELETE），不需要 -wal/-shm。
+ * 返回 true=成功写入 dst；false=失败（调用方回退到旧拷贝）。
+ */
+function sqliteBackup(python, srcFile, dstFile, logger) {
+  const code = [
+    'import sqlite3, sys, pathlib',
+    'src, dst = sys.argv[1], sys.argv[2]',
+    'uri = pathlib.Path(src).resolve().as_uri() + "?mode=ro"',
+    's = sqlite3.connect(uri, uri=True, timeout=10.0)',
+    'd = sqlite3.connect(dst)',
+    'try:',
+    '    s.backup(d)',
+    '    d.execute("PRAGMA journal_mode=DELETE")',
+    '    d.commit()',
+    'finally:',
+    '    d.close()',
+    '    s.close()',
+  ].join('\n')
+  try {
+    const r = spawnSync(python, ['-c', code, srcFile, dstFile], {
+      windowsHide: true, timeout: 120000, encoding: 'utf8',
+    })
+    if (r.error) throw r.error
+    if (r.status !== 0) throw new Error((r.stderr || '').trim() || `python exited ${r.status}`)
+    return isFile(dstFile) && isSqliteFile(dstFile)
+  } catch (error) {
+    if (typeof logger?.warn === 'function') {
+      logger.warn(`[dafeiyu/archive] SQLite backup 失败，回退为逐文件拷贝: ${String(error)}`)
+    }
+    try { fs.unlinkSync(dstFile) } catch { /* ignore */ }
+    return false
+  }
+}
+
+/** 把白名单文件复制到临时目录，返回 { root, inner }。读取用原始绝对路径。
+ *  database = 要归档的源库路径；python = 用于 SQLite backup 的解释器。 */
+function stage(source, entries, { database = '', python = 'python', logger } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dafeiyu-archive-'))
   const inner = path.join(root, path.basename(source))
   fs.mkdirSync(inner, { recursive: true })
+  let consistent = false
+  if (database && isSqliteFile(database)) {
+    const relDb = entries.find((e) => e.abs === database)?.rel || path.basename(database)
+    const dst = path.join(inner, relDb)
+    fs.mkdirSync(path.dirname(dst), { recursive: true })
+    consistent = sqliteBackup(python, database, dst, logger)
+  }
   for (const entry of entries) {
+    // 一致快照模式下跳过原始主库及 -wal/-shm（单文件已包含全部已提交事务）
+    if (consistent && (entry.abs === database || entry.abs === `${database}-wal` || entry.abs === `${database}-shm`)) continue
     const dest = path.join(inner, entry.rel)
     fs.mkdirSync(path.dirname(dest), { recursive: true })
     fs.copyFileSync(entry.abs, dest)
   }
-  return { root, inner }
+  return { root, inner, consistent }
 }
 
 /** 只保留最近 keep 份归档。 */
@@ -188,9 +265,10 @@ function prune(directory, keep) {
  * @param options.dbFile 明确的库文件路径（config.dbPath），缺省时在 source 里找 mem.db
  * @param options.extraSnapshotDirs 额外的快照目录（如 dbPath 所在目录的 backups/）
  * @param options.logger 宿主 logger
+ * @param options.python Python 解释器（用于 SQLite 在线 backup 生成一致快照），默认 'python'
  * @returns {{ files: {file,removed,entryCount}[], file: string, removed: string[], entryCount: number }}
  */
-export async function archiveFolder(source, outDir, { keep = 40, logger, dbFile, extraSnapshotDirs = [] } = {}) {
+export async function archiveFolder(source, outDir, { keep = 40, logger, dbFile, extraSnapshotDirs = [], python = 'python' } = {}) {
   const resolvedSource = path.resolve(source)
   if (!fs.existsSync(resolvedSource)) throw new Error(`archive source does not exist: ${resolvedSource}`)
   if (!fs.statSync(resolvedSource).isDirectory()) throw new Error(`archive source is not a directory: ${resolvedSource}`)
@@ -207,7 +285,9 @@ export async function archiveFolder(source, outDir, { keep = 40, logger, dbFile,
     throw new Error(`no memory data found in ${resolvedSource}（需要 mem.db 或 backups/snapshot-*.json）`)
   }
 
-  const staged = stage(resolvedSource, entries)
+  // 要归档的源库：优先显式 dbFile；否则取收集到的 mem.db
+  const database = dbFile ? path.resolve(dbFile) : (entries.find((e) => path.basename(e.rel) === 'mem.db')?.abs || '')
+  const staged = stage(resolvedSource, entries, { database, python, logger })
   const files = []
   try {
     for (const resolvedOut of dirs) {
@@ -219,12 +299,20 @@ export async function archiveFolder(source, outDir, { keep = 40, logger, dbFile,
         if (typeof logger?.warn === 'function') {
           logger.warn(`[dafeiyu/archive] tar 失败，改用 Compress-Archive: ${String(tarError)}`)
         }
+        // 0.1.2：tar 半途失败可能留下半截/损坏的目标文件——先删掉再回退，
+        // 回退失败也要清掉残留，不能让「坏 zip」冒充归档。
+        try { fs.unlinkSync(file) } catch { /* 不存在也没关系 */ }
         const escapedInner = staged.inner.replace(/'/gu, "''")
         const escapedFile = file.replace(/'/gu, "''")
-        await run('powershell', [
-          '-NoProfile', '-NonInteractive', '-Command',
-          `Compress-Archive -Path '${escapedInner}' -DestinationPath '${escapedFile}' -Force`,
-        ])
+        try {
+          await run('powershell', [
+            '-NoProfile', '-NonInteractive', '-Command',
+            `Compress-Archive -Path '${escapedInner}' -DestinationPath '${escapedFile}' -Force`,
+          ])
+        } catch (psError) {
+          try { fs.unlinkSync(file) } catch { /* ignore */ }
+          throw new Error(`归档失败：tar 与 Compress-Archive 回退均失败（${String(tarError)}；${String(psError)}）`)
+        }
       }
       let entryCount = 0
       try {
@@ -241,6 +329,7 @@ export async function archiveFolder(source, outDir, { keep = 40, logger, dbFile,
       files.push({ file, removed, entryCount })
       if (typeof logger?.info === 'function') {
         logger.info(`[dafeiyu/archive] ${path.basename(file)}（${entries.length} 个记忆文件）`
+          + `${staged.consistent ? '，库为 SQLite 一致快照' : ''}`
           + `${removed.length === 0 ? '' : `，清理 ${removed.length} 份旧归档`}`)
       }
     }

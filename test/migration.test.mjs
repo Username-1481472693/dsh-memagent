@@ -37,24 +37,29 @@ async function main() {
     py([fixture, 'degrade', dbPath])
     assert.equal(meta().schema_version, '9', '夹具应处于 v9')
 
-    // 2) 迁移前 recall 也安全（词面通道按词频 1 退化，不报错）
-    const r0 = await runCli(cfg, ['recall', '实验'], { python, cwd: root })
-    assert.ok(r0.ok, '迁移前 recall 不应报错: ' + JSON.stringify(r0.error))
-
-    // 3) init → 迁移：tf 列占位 + 待回填标记
+    // 2) init → 迁移：tf 列占位 + 待回填标记
+    //    （0.1.2 起 connect 会在写锁事务里自动迁移，不再等显式 init）
     const init = await runCli(cfg, ['init'], { python, cwd: root })
     assert.ok(init.ok, 'init 应成功: ' + JSON.stringify(init.error))
     let m = meta()
     assert.equal(m.schema_version, '10', '迁移后 schema_version 应为 10')
     assert.equal(m.index_tf_pending, '1', '迁移后应标记词频待回填')
 
-    // 4) recall 触发回填并清标记，节点内容不丢
+    // 3) recall 触发回填并清标记，节点内容不丢
     const r1 = await runCli(cfg, ['recall', '实验'], { python, cwd: root })
     assert.ok(r1.ok, '回填后的 recall 应成功: ' + JSON.stringify(r1.error))
     assert.ok(JSON.stringify(r1.data).includes('关于记忆的实验节点'),
       '迁移后节点内容应仍可被检索')
     m = meta()
     assert.equal(m.index_tf_pending, '0', '回填后应清标记')
+
+    // 3.5) 未显式 init、直接 recall 的 v9 库也会自动迁移并完成词频回填
+    py([fixture, 'degrade', dbPath])
+    const r2 = await runCli(cfg, ['recall', '实验'], { python, cwd: root })
+    assert.ok(r2.ok, 'v9 库直接 recall 应自动迁移并成功: ' + JSON.stringify(r2.error))
+    m = meta()
+    assert.equal(m.schema_version, '10', '直接 recall 后 schema_version 应为 10')
+    assert.equal(m.index_tf_pending, '0', '自动迁移后应在同一次 recall 内完成回填')
 
     // 5) 索引行都带真实 tf（≥1）
     const dump = JSON.parse(py([fixture, 'indexdump', dbPath]))

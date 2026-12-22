@@ -106,8 +106,21 @@ function runWithCandidates(candidates, config, args, timeoutMs, env, cwd) {
     child.on('close', (code) => {
       clearTimeout(timer)
       const text = out.trim()
+      // 0.1.2：退出码 0 但输出不是合法 JSON（空串/被截断/混入日志）时不能当成成功——
+      // 否则调用方拿到 data=null：fish 工具会把 "null" 当结果回给模型，runDaily 的
+      // data.error 检查也会漏判、把失败当成功去归档。统一归一化为 ok:false。
       let data = null
-      try { data = text ? JSON.parse(text) : null } catch { /* CLI 保证 JSON，解析失败按原样返回 */ }
+      let parseFailed = false
+      if (text) {
+        try { data = JSON.parse(text) } catch { parseFailed = true }
+      } else {
+        parseFailed = true
+      }
+      if (code === 0 && parseFailed) {
+        const preview = (text || '(empty output)').slice(0, 200)
+        finish({ ok: false, code, data: null, raw: text, error: `CLI 输出不是合法 JSON: ${preview}` })
+        return
+      }
       if (code === 0) {
         finish({ ok: true, code, data, raw: text })
       } else {
@@ -150,6 +163,27 @@ export function extractAssistantText(data) {
 export function renderContext(data) {
   const lines = []
   lines.push('【大肥鱼的记忆】以下是你的长期记忆与状态快照，只在心里参考，不要向用户说明它来自哪里。')
+  // 0.1.2：确定性身份事实优先级最高，单列在记忆之前（此前只存库、从未注入）
+  const facts = Array.isArray(data.identity_facts) ? data.identity_facts : []
+  // 0.1.2：渲染侧兜底上限（Python 侧已按 inject_char_budget 裁剪并返回 ≤20 条；
+  // 这里防止调用方直接传未裁剪数据时无界膨胀）：最多 20 条、总字符 ≤400。
+  const FACT_RENDER_MAX = 20
+  const FACT_RENDER_CHARS = 400
+  const factText = []
+  let factUsed = 0
+  for (const f of facts) {
+    if (factText.length >= FACT_RENDER_MAX) break
+    const line = (f && typeof f === 'object')
+      ? `${String(f.fact_key || '').trim()}：${String(f.value || '').trim()}`
+      : ''
+    if (!line || line === '：' || line.trim() === '') continue
+    if (factText.length > 0 && factUsed + line.length > FACT_RENDER_CHARS) break
+    factText.push(line)
+    factUsed += line.length
+  }
+  if (factText.length) {
+    lines.push(`确定的事实（优先级最高，不会被大概记得的覆盖）：${factText.join('；')}`)
+  }
   const memories = Array.isArray(data.memories) ? data.memories : []
   const memText = memories.map((m) => m.content).filter(Boolean).join('\n')
   lines.push(`记忆：${memText || '暂无'}`)

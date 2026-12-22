@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 import urllib.error
 import urllib.request
 
 __all__ = [
-    "LLMError", "cheap_call", "strong_call",
+    "LLMError", "BudgetExceeded", "cheap_call", "strong_call",
     "set_cheap_backend", "set_strong_backend", "reset_backends",
+    "set_deadline",
 ]
 
 
@@ -30,12 +33,46 @@ class LLMError(RuntimeError):
     """模型调用失败（网络/格式/配置）。调用方应降级处理，不要崩溃。"""
 
 
+class BudgetExceeded(LLMError):
+    """0.1.2：整个 daily 的墙钟预算已用完。
+
+    与普通 LLMError 不同：**不能被各步静默降级**——必须一路抛到 run_daily，
+    让本次 daily 以失败告终（未消费 turn 保留、今天不再自动重试），
+    而不是在预算耗尽后用空结果把 turn 标记成「已整理」。
+    """
+
+
 _cheap_backend = None
 _strong_backend = None
+# 0.1.2：整个 daily 的墙钟截止时间（monotonic 秒）。设置后任何一次模型调用
+# 都按「剩余时间」收紧超时；剩余不足 _MIN_CALL_BUDGET 时直接 LLMError，
+# 让各步按既有降级路径快速走完（返回默认值），而不是每步各等满 120 秒。
+_DEADLINE = None
+_MIN_CALL_BUDGET = 2.0
+
+
+def set_deadline(seconds: float | None) -> None:
+    """设置/清除全局模型调用截止（秒）；None 表示不限制。"""
+    global _DEADLINE
+    if seconds is None:
+        _DEADLINE = None
+    else:
+        _DEADLINE = time.monotonic() + max(0.0, float(seconds))
+
+
+def _remaining() -> float | None:
+    if _DEADLINE is None:
+        return None
+    return _DEADLINE - time.monotonic()
 
 
 def _http_chat(base_url: str, api_key: str, model: str, prompt: str,
                temperature: float = 0.0, timeout: float = 30.0) -> str:
+    remaining = _remaining()
+    if remaining is not None:
+        if remaining < _MIN_CALL_BUDGET:
+            raise BudgetExceeded("模型调用预算已用完（daily 截止时间到）")
+        timeout = min(timeout, remaining)
     url = base_url.rstrip("/") + "/chat/completions"
     payload = {
         "model": model,

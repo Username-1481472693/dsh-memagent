@@ -143,9 +143,17 @@ def main(argv=None) -> int:
 
     dly = sp("daily")
     dly.add_argument("--no-dream", action="store_true", dest="no_dream")
+    # 0.1.2：整个 daily 的墙钟预算（秒），默认 560（插件子进程超时 600s）
+    dly.add_argument("--budget-seconds", type=float, default=None, dest="budget_seconds")
 
     # ---- 动机引擎（阶段六）----
     sp("pulse")
+    nt = sp("notice")
+    nt_sub = nt.add_subparsers(dest="notice_cmd", required=True)
+    nsp(nt_sub, "clear")
+    nt_set = nsp(nt_sub, "set")
+    nt_set.add_argument("--reason", default="")
+    nt_set.add_argument("--at", default="")
 
     ob = sp("outbox")
     ob_sub = ob.add_subparsers(dest="outbox_cmd", required=True)
@@ -268,6 +276,8 @@ def main(argv=None) -> int:
     ex.add_argument("--hooks", action="store_true")
     ex.add_argument("--tree", action="store_true")
     ex.add_argument("--params", action="store_true")
+    ex.add_argument("--history", action="store_true",
+                    help="连同原始 turns / affect_state 一起导出（默认导出）")
 
     im = sp("import")
     im.add_argument("path")
@@ -289,6 +299,12 @@ def main(argv=None) -> int:
     fh.add_argument("key", nargs="?")
     fh.add_argument("--limit", type=int, default=50)
 
+    # 0.1.2：召回反馈闭环（采纳 / 忽略 / 纠正）
+    fb = sp("feedback")
+    fb.add_argument("node_id", type=int)
+    fb.add_argument("verdict", choices=("adopted", "ignored", "corrected"))
+    fb.add_argument("--detail", default="")
+
     it = sp("intent")
     it_sub = it.add_subparsers(dest="intent_cmd", required=True)
     it_list = nsp(it_sub, "list")
@@ -307,6 +323,9 @@ def main(argv=None) -> int:
     ca_add.add_argument("--goal", type=int, dest="goal_id")
     ca_rs = nsp(ca_sub, "resolve")
     ca_rs.add_argument("id", type=int)
+    ca_ck = nsp(ca_sub, "check")
+    ca_ck.add_argument("--text", required=True)
+    ca_ck.add_argument("--id", type=int, dest="care_id", default=None)
 
     be = sp("belief")
     be_sub = be.add_subparsers(dest="belief_cmd", required=True)
@@ -441,10 +460,36 @@ def _dispatch(args, dbp) -> int:
             db_path=dbp)
         # 注入字符预算（对标 fish 的 token 预算，本地化：无 tiktoken 依赖）
         budget = int(system.get_param_int("inject_char_budget", 800, db_path=dbp))
+        # 0.1.2：确定性事实也受同一份字符预算约束（最多 20 条、每条最多 120 字），
+        # 此前全量返回、无上限，facts 攒多了每轮上下文线性膨胀、预算形同虚设。
+        # 事实优先级最高，按顺序先分配：最多 20 条、每条最多 120 字、总计不超过
+        # 总预算的 60%（给记忆保底留 40%）；单条超长截断并标记 truncated。
+        FACT_MAX_ITEMS = 20
+        FACT_MAX_CHARS = 120
+        fact_budget = int(budget * 0.6)
+        facts_in = res.get("identity_facts", []) or []
+        facts_out, fact_used, facts_truncated = [], 0, False
+        for f in facts_in:
+            if len(facts_out) >= FACT_MAX_ITEMS:
+                facts_truncated = True
+                break
+            key = str(f.get("fact_key", ""))[:40]
+            val = str(f.get("value", ""))
+            if len(val) > FACT_MAX_CHARS:
+                val = val[:FACT_MAX_CHARS] + "…"
+                facts_truncated = True
+            text = f"{key}：{val}"
+            if facts_out and fact_used + len(text) > fact_budget:
+                facts_truncated = True
+                break
+            facts_out.append({**f, "fact_key": key, "value": val})
+            fact_used += len(text)
+        # 记忆预算 = 总预算 − 事实实际占用（事实已封顶 60%，记忆至少保留 40%）
+        mem_budget = max(budget - fact_used, budget - fact_budget)
         used, trimmed = 0, []
         for m in res["memory"]:
             n = len(str(m.get("content", "")))
-            if trimmed and used + n > budget:
+            if trimmed and used + n > mem_budget:
                 break
             trimmed.append(m)
             used += n
@@ -464,13 +509,29 @@ def _dispatch(args, dbp) -> int:
             "active_goals": res.get("active_goals", []),
             "latest_reflection": res.get("latest_reflection"),
             "pending_intents": res.get("pending_intents", []),
+            "identity_facts": facts_out,
+            "facts_truncated": facts_truncated,
+            "facts_chars": fact_used,
+            "pending_notice": res.get("pending_notice"),
         })
+        # 0.1.2：不再在这里清 pending_notice——由插件在渲染并构造好注入消息后
+        # 调 `notice clear` 消费；若插件中途抛错，提示会留到下一轮。
     elif args.cmd == "daily":
         db.init_db(dbp)  # 幂等
-        _out(consolidate.run_daily(do_dream=not args.no_dream, db_path=dbp))
+        _out(consolidate.run_daily(do_dream=not args.no_dream, db_path=dbp,
+                                   budget_seconds=getattr(args, "budget_seconds", None)))
     elif args.cmd == "pulse":
         db.init_db(dbp)
         _out(system.pulse(db_path=dbp))
+    elif args.cmd == "notice":
+        # 0.1.2：轻提示落库控制（clear / set --reason R --at T）
+        if args.notice_cmd == "clear":
+            system.set_pending_notice(None, db_path=dbp)
+            _out({"cleared": True})
+        else:
+            system.set_pending_notice({"reason": args.reason or "", "at": args.at or ""},
+                                      db_path=dbp)
+            _out({"pending_notice": {"reason": args.reason or "", "at": args.at or ""}})
     elif args.cmd == "outbox":
         db.init_db(dbp)
         if args.outbox_cmd == "fetch":
@@ -502,7 +563,9 @@ def _dispatch(args, dbp) -> int:
             scope.append("tree")
         if args.params:
             scope.append("params")
-        scope = scope or ["hooks", "tree", "params", "life"]
+        if args.history:
+            scope.append("history")
+        scope = scope or ["hooks", "tree", "params", "life", "history"]
         snap = system.export_snapshot(scope=scope, out=args.out, db_path=dbp)
         if args.out:
             _out({"out": args.out,
@@ -524,6 +587,9 @@ def _dispatch(args, dbp) -> int:
             _out(system.rollback_fact(args.key, db_path=dbp))
         elif args.fact_cmd == "history":
             _out(system.fact_history(key=args.key, limit=args.limit, db_path=dbp))
+    elif args.cmd == "feedback":
+        _out(memory.record_recall_feedback(args.node_id, args.verdict,
+                                           detail=args.detail or "", db_path=dbp))
     elif args.cmd == "intent":
         if args.intent_cmd == "list":
             _out(system.list_intents(status=args.status, db_path=dbp))
@@ -540,6 +606,9 @@ def _dispatch(args, dbp) -> int:
                                  db_path=dbp))
         elif args.care_cmd == "resolve":
             _out(system.resolve_care(args.id, db_path=dbp))
+        elif args.care_cmd == "check":
+            _out(system.check_care_response(args.text, care_id=args.care_id,
+                                            db_path=dbp))
     elif args.cmd == "belief":
         if args.belief_cmd == "list":
             _out(system.list_beliefs(status=args.status, db_path=dbp))

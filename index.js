@@ -18,6 +18,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
 import {
   runCli, resolveCwd, pickPython, extractUserText, extractAssistantText,
   renderContext, llmEnv,
@@ -27,6 +28,16 @@ import { archiveFolder } from './archive.js'
 
 /** Loader 诊断用的插件名。 */
 export const name = 'dafeiyu'
+
+/** 0.1.2：版本号唯一来源是 package.json（describe 返回值也从这里读，不再手写）。 */
+const PKG_VERSION = (() => {
+  try {
+    const req = createRequire(import.meta.url)
+    return String(req('./package.json').version || '0.0.0')
+  } catch {
+    return '0.0.0'
+  }
+})()
 
 /** 本插件依赖的宿主服务。 */
 export const inject = ['agents', 'tools']
@@ -115,6 +126,21 @@ export const AI_RUNTIME_KEYS = new Set(['idle', 'schedule'])
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
+/**
+ * 0.1.2：模型/子进程时间预算（统一口径，避免「子进程先被杀、内部 LLM 还在等」）。
+ *  - Python 单次模型调用上限 MEMAGENT_LLM_TIMEOUT = 120s
+ *  - 模型环回桥单次调用上限 135s（比 Python 侧多 15s，让 Python 先拿到结构化超时）
+ *  - turn 子进程 150s（> 120s + Python 启动/检索开销）：慢模型下不再半路被杀、注入不丢
+ *  - pulse 子进程 150s（内部 strong_call 同样有 120s 上限）
+ *  - daily 子进程 600s：run_daily 多步都可能走 LLM（filter 逐条 / extract / reconstruct /
+ *    curiosity / reflection / dream / goals），240s 在对话稍多时必然不够。
+ */
+export const LLM_TIMEOUT_MS = 120000
+export const BRIDGE_TIMEOUT_MS = 135000
+export const TURN_TIMEOUT_MS = 150000
+export const PULSE_TIMEOUT_MS = 150000
+export const DAILY_TIMEOUT_MS = 600000
+
 /** 本地时间戳（无时区，YYYY-MM-DDTHH:MM:SS）——与 Python 的 datetime.now().isoformat()
  *  口径一致。**不要用 toISOString()**：那是 UTC，凌晨会被 slice 成「前一天」。 */
 export function localStamp(d = new Date()) {
@@ -175,6 +201,17 @@ export function idleDue(idle, now, lastActivityAt, ranTodayNow) {
 }
 
 /** 保存位置列表校验（bridge 与 fish_admin 同一口径，导出仅为可测试性）。 */
+export function autoDailyRetryAllowed(failureDay, failureCount, today, maxAttempts = 1) {
+  if (!failureDay || failureDay !== today) return true // 换天：重新允许
+  return !(Number(failureCount) >= maxAttempts)
+}
+
+/** 0.1.2：turn 注入/回写用的子进程超时（独立于通用工具超时，>= Python 内部 LLM 预算）。 */
+export function turnTimeoutMs(base) {
+  const n = Number(base)
+  return Math.max(Number.isFinite(n) ? n : 0, TURN_TIMEOUT_MS)
+}
+
 export function validateSaveLocations(input) {
   if (!Array.isArray(input) || input.length === 0) {
     return { ok: false, code: 'bad-locations', message: 'saveLocations 必须是非空数组 [{path,enabled}]，path 非空' }
@@ -200,15 +237,83 @@ export function parseLocalStamp(value) {
   return Number.isFinite(ms) ? ms : null
 }
 
-/** 定时任务列表归一化：非法时间丢弃；空列表回落到默认 23:30。 */
+/** 0.1.2：定时任务稳定 id。锁挂在 id 上而不是数组下标——删除/重排任务后
+ *  锁仍跟着原来那个任务走，不会错位，也不能靠换下标绕过。 */
+const TASK_ID_RE = /^[\w-]{1,24}$/
+const newTaskId = () => `t${randomUUID().replace(/-/g, '').slice(0, 8)}`
+const validTaskId = (id) => (typeof id === 'string' && TASK_ID_RE.test(id) ? id : '')
+
+/** 定时任务列表归一化：非法时间丢弃；空列表回落到默认 23:30；保留/补发稳定 id。 */
 export function normalizeScheduleTasks(tasks) {
   const list = Array.isArray(tasks) ? tasks : []
   const out = []
-  for (const t of list) {
+  const used = new Set()
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i]
     if (!t || typeof t.time !== 'string' || !TIME_RE.test(t.time)) continue
-    out.push({ time: t.time, enabled: t.enabled !== false })
+    let id = validTaskId(t.id)
+    if (!id || used.has(id)) {
+      // 旧配置没有 id：按「下标 + 时间」生成确定性 id，保证同一份配置每次归一化
+      // 得到同一个 id（否则每次调用都是随机 id，锁就永远对不上任务）。
+      id = `t-${i}-${t.time.replace(':', '')}`
+      let n = 1
+      while (used.has(id)) id = `t-${i}-${t.time.replace(':', '')}-${n++}`
+    }
+    used.add(id)
+    out.push({ id, time: t.time, enabled: t.enabled !== false })
   }
-  return out.length > 0 ? out : [{ time: '23:30', enabled: true }]
+  if (out.length === 0) return [{ id: 't-default-2330', time: '23:30', enabled: true }]
+  return out
+}
+
+/**
+ * 0.1.2：把「外部提交的任务列表」与当前任务列表对账，尽量让同一个任务保持同一个 id。
+ *  - 提交项带合法 id → 沿用该 id（锁跟着它）；
+ *  - 没带 id（旧客户端 / 旧配置）→ 优先继承同下标且时间相同的当前任务 id，
+ *    否则继承同时间且未被占用的当前任务 id，再否则发新 id。
+ * 这样旧前端提交的 tasks 不会让锁丢失，AI 也无法通过省略 id 把被锁任务伪装成新任务。
+ */
+export function reconcileScheduleTasks(incoming, current) {
+  const cur = (Array.isArray(current) ? current : []).filter((t) => t && validTaskId(t.id))
+  const claimed = new Set()
+  const list = Array.isArray(incoming) ? incoming : []
+  const out = []
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i]
+    if (!t || typeof t.time !== 'string' || !TIME_RE.test(t.time)) continue
+    let id = validTaskId(t.id)
+    if (id && cur.some((c) => c.id === id)) {
+      if (claimed.has(id)) id = ''
+    } else {
+      id = ''
+    }
+    if (!id) {
+      const sameIdx = cur[i]
+      if (sameIdx && !claimed.has(sameIdx.id) && sameIdx.time === t.time) id = sameIdx.id
+      else {
+        const same = cur.find((c) => !claimed.has(c.id) && c.time === t.time)
+        if (same) id = same.id
+      }
+    }
+    if (!id) id = newTaskId()
+    claimed.add(id)
+    out.push({ id, time: t.time, enabled: t.enabled !== false })
+  }
+  if (out.length === 0) return [{ id: newTaskId(), time: '23:30', enabled: true }]
+  return out
+}
+
+/** 0.1.2：清掉指向已不存在任务的 schedule.<id> 锁（保留 schedule 总锁与其他锁）。 */
+export function pruneScheduleLocks(locks, tasks) {
+  const ids = new Set((tasks || []).map((t) => t && t.id).filter(Boolean))
+  const out = {}
+  for (const [k, v] of Object.entries(locks || {})) {
+    const m = /^schedule\.(.+)$/.exec(k)
+    // 任务级锁的键是 schedule.<任务 id>；指向不存在任务的（含旧版数字下标锁）一律清掉。
+    if (m && !ids.has(m[1])) continue
+    out[k] = v
+  }
+  return out
 }
 
 /** 运行时设置归一化（导出仅为可测试性）。fallbackDir：无保存位置时的默认主位置。 */
@@ -226,7 +331,7 @@ export function normalizeRuntimeSettings(raw, fallbackDir, fallbackKeep) {
   const saveLocations = locs.length > 0
     ? locs
     : [{ path: String(fallbackDir || ''), enabled: true }]
-  // 0.1.3：至少保留一个启用的保存位置——否则 activeSaveDirs() 为空，所有归档挂掉。
+  // 0.1.2：至少保留一个启用的保存位置——否则 activeSaveDirs() 为空，所有归档挂掉。
   // 全禁用时强制把第一个置为启用（读侧兜底，坏状态自愈）。
   if (!saveLocations.some((loc) => loc.enabled)) saveLocations[0].enabled = true
   const triggers = {
@@ -239,6 +344,7 @@ export function normalizeRuntimeSettings(raw, fallbackDir, fallbackKeep) {
     },
     scheduled: {
       enabled: s.triggers?.scheduled?.enabled !== false,
+      // 0.1.2：任务带稳定 id；旧版按下标的 schedule.<i> 锁会在下面迁移到任务 id
       tasks: normalizeScheduleTasks(s.triggers?.scheduled?.tasks),
       catchUp: s.triggers?.scheduled?.catchUp !== false,
     },
@@ -257,6 +363,19 @@ export function normalizeRuntimeSettings(raw, fallbackDir, fallbackKeep) {
   const rawLocks = (s.locks && typeof s.locks === 'object') ? s.locks : {}
   for (const [key, val] of Object.entries(rawLocks)) {
     if (val === true && /^[\w.#-]{1,64}$/.test(key)) locks[key] = true
+  }
+  // 0.1.2：旧下标锁 → 任务 id 锁（幂等），再清掉指向已不存在任务的 id 锁。
+  triggers.scheduled.tasks.forEach((task, i) => {
+    const legacy = `schedule.${i}`
+    if (locks[legacy]) {
+      locks[`schedule.${task.id}`] = true
+      delete locks[legacy]
+    }
+  })
+  for (const key of Object.keys(locks)) {
+    if (!key.startsWith('schedule.')) continue
+    const target = key.slice('schedule.'.length)
+    if (/^\d+$/.test(target) || !triggers.scheduled.tasks.some((t) => t.id === target)) delete locks[key]
   }
   return { saveLocations, archiveKeep: keep, triggers, notices, aiAdjust, locks }
 }
@@ -333,11 +452,18 @@ function sleepWords(config, dataRoot) {
   return splitWords(config.sleepKeywords)
 }
 
-function isSleepText(config, text, dataRoot) {
+export function isSleepText(config, text, dataRoot) {
   const normalized = String(text ?? '').trim()
   if (normalized === '') return false
-  return sleepWords(config, dataRoot).some((word) => normalized === word
-    || normalized.startsWith(`${word}`) && normalized.length <= word.length + 6)
+  return sleepWords(config, dataRoot).some((word) => {
+    if (normalized === word) return true
+    // 0.1.2：只容忍词后的语气/标点尾巴（「睡觉吧」「晚安啦~」「睡觉了！」），
+    // 不再把「睡觉2026」「晚安家人们」这类带实义后缀的句子当成触发词。
+    if (!normalized.startsWith(word)) return false
+    const tail = normalized.slice(word.length)
+    if (tail.length > 4) return false
+    return /^[\s,，。.!！?？~～…、了吧啦呀啊哦喔噢呢哈嘛噢呐哪哟]*$/u.test(tail)
+  })
 }
 
 /** 会话自身的模型路由：优先跟随该会话当前选择，缺失时由桥回落到默认选择。 */
@@ -409,7 +535,7 @@ const TOOL_PARAMETERS = {
         'fact_set', 'fact_unset', 'fact_rollback', 'intents', 'care_list',
         'care_add', 'care_resolve', 'beliefs', 'belief_approve', 'belief_reject',
         'params_show', 'params_set', 'pulse', 'daily', 'backup', 'pulse_every',
-        'sleep_words', 'schedule'],
+        'sleep_words', 'schedule', 'recall_feedback', 'hook_feedback'],
       description: 'Operation to run against the memory system.',
     },
     query: { type: 'string', description: 'Recall query text (op=recall).' },
@@ -424,7 +550,14 @@ const TOOL_PARAMETERS = {
     topic: { type: 'string', description: 'Care topic, de-identified (op=care_add).' },
     days: { type: 'integer', description: 'Expiry in days from now (op=care_add).' },
     salience: { type: 'number', description: 'Salience 0~1 (op=care_add).' },
-    id: { type: 'integer', description: 'Care thread or belief candidate id.' },
+    id: { type: 'integer', description: 'Care thread, belief candidate, or recalled node id (op=recall_feedback).' },
+    verdict: {
+      type: 'string',
+      enum: ['adopted', 'ignored', 'corrected'],
+      description: 'op=recall_feedback: adopted 采纳这条记忆（importance 轻微上调）；ignored 忽略（轻微下调）；corrected 纠正（需同时给 detail=纠正后的内容，旧版进版本链）。',
+    },
+    hook_id: { type: 'integer', description: 'Hook id (op=hook_feedback).' },
+    detail: { type: 'string', description: 'op=recall_feedback 且 verdict=corrected 时：纠正后的记忆内容。' },
     status: {
       type: 'string',
       enum: ['pending', 'active', 'injected', 'done', 'dropped', 'resolved', 'dormant', 'approved', 'rejected'],
@@ -482,8 +615,11 @@ const TOOL_OPS = {
   belief_approve: (a) => ['belief', 'approve', String(a.id)],
   belief_reject: (a) => ['belief', 'reject', String(a.id)],
   params_show: () => ['params', 'show'],
-  pulse: () => ['pulse'],
   daily: () => ['daily'],
+  recall_feedback: (a) => ['feedback', String(a.id), String(a.verdict || ''),
+    ...(a.detail ? ['--detail', String(a.detail)] : [])],
+  hook_feedback: (a) => ['hook', 'feedback', String(a.hook_id),
+    String(a.verdict) === 'ignored' ? '--ignored' : '--adopted'],
 }
 
 /** fish_admin 工具：记忆库管理（0.1.2 收敛：只读查看 + 导出 + 保存位置/保留份数）。 */
@@ -575,6 +711,17 @@ export async function apply(ctx, rawConfig) {
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
     fs.renameSync(tmp, settingsFile)
   }
+  // 0.1.2：settings.json 的乐观并发版本号。每次写入自增；插件页保存时带上
+  // 它加载时的 baseRev，若期间 AI 的 fish schedule / storage_update 改过文件，
+  // 版本不一致就拒绝整次运行时保存，避免旧草稿覆盖掉 AI 刚做的修改。
+  const settingsRev = () => {
+    const r = Number(readRuntimeSettings()._rev)
+    return Number.isInteger(r) && r > 0 ? r : 0
+  }
+  const bumpSettingsRev = (raw) => {
+    raw._rev = (Number(raw._rev) > 0 ? Number(raw._rev) : 0) + 1
+    return raw
+  }
   // 默认主保存位置：旧 archiveDir 配置优先（向后兼容），否则数据目录/backups
   const defaultSaveDir = config.archiveDir || path.join(dataRoot, 'backups')
   const effectiveRuntime = () => normalizeRuntimeSettings(
@@ -615,6 +762,11 @@ export async function apply(ctx, rawConfig) {
   const pendingWrite = new Map()
   /** 本轮用户是否说了「睡觉」：即使没有注入成功，也要在收尾触发 daily。 */
   const sleepPending = new Map()
+  /** 0.1.3：主动开口闭环——会话发出牵挂开场白后，等下一条真实用户消息来
+   *  判定「是否被接住」。值：{ careId, at }；超过 24h 未回应的不再补判
+   *  （交给 daily 的 care_sweep / 无视降权处理）。 */
+  const pendingCareCheck = new Map()
+  const CARE_CHECK_WINDOW_MS = 24 * 3600 * 1000
 
   // ---- 模型环回桥：让 memagent 跟随 DSH 当前模型选择（未显式配置端点时启用） ----
   let bridge
@@ -623,7 +775,7 @@ export async function apply(ctx, rawConfig) {
       bridge = await startLlmBridge(ctx, {
         logger: ctx.logger,
         maxTokens: config.bridgeMaxTokens,
-        timeoutMs: Math.max(timeoutMs * 4, 120000),
+        timeoutMs: BRIDGE_TIMEOUT_MS,
       })
       log(ctx, 'info', `模型环回桥已启动：${bridge.baseURL}`)
     } catch (error) {
@@ -643,6 +795,25 @@ export async function apply(ctx, rawConfig) {
     ...rt.env,
   }
   const envFor = (agent) => ({ ...baseEnv, ...routeEnv(agent) })
+  /**
+   * 0.1.2：pulse 的「刚聊过不打扰」门控读 turns 表最后一条时间戳，而 write 在
+   * turn-stopping 之后异步执行——write 慢时窗口内 pulse 会误判「很久没聊」。
+   * 插件在 pre-step / assistant-stream 同步更新 lastActivityAt；pulse 前把它写到
+   * 数据目录的 pulse-activity.json 并通过环境变量告诉 Python，门控取
+   * max(turns 最后时间, 活动文件时间)。
+   */
+  const PULSE_ACTIVITY_FILE = path.join(dataRoot, 'pulse-activity.json')
+  /** 最近一次真实用户活动（pre-step 收到真实用户消息 / 助手流结束）；0 表示本次进程还没见过。 */
+  let lastRealUserAt = 0
+  const writePulseActivity = () => {
+    try {
+      // 进程启动后还没见过真实用户消息时不要写旧值（可能覆盖掉 Python 侧刚读到的新值）；
+      // 首次由 backfillState 的 last_turn_at 初始化 lastRealUserAt。
+      if (lastRealUserAt <= 0) return
+      fs.mkdirSync(dataRoot, { recursive: true })
+      fs.writeFileSync(PULSE_ACTIVITY_FILE, JSON.stringify({ at: localStamp(new Date(lastRealUserAt)) }), 'utf8')
+    } catch { /* 门控兜底，失败不影响主流程 */ }
+  }
 
   // ---- 记忆归档：daily 成功后，把「记忆数据」压成带时间戳的 zip 放进备份目录 ----
   // 归档源必须是数据目录，不是代码目录：
@@ -655,7 +826,7 @@ export async function apply(ctx, rawConfig) {
   // 明确的库文件：优先 config.dbPath；开发形态下 mem.db 就在归档源里，交给目录探测
   const archiveDb = config.dbPath ? path.resolve(config.dbPath) : ''
   // 0.1.2：多目标归档——主位置 + 副本位置，每个位置独立轮转（archiveKeep ≥10）
-  // 0.1.3：dbPath 在数据目录外时，Python 的每日快照落在 dbPath 所在目录的 backups/，
+  // 0.1.2：dbPath 在数据目录外时，Python 的每日快照落在 dbPath 所在目录的 backups/，
   // 这里把它也作为额外快照目录交给 archive.js（否则即使库能归档，快照也收不进去）。
   const extraSnapshotDirs = []
   if (archiveDb) {
@@ -672,6 +843,7 @@ export async function apply(ctx, rawConfig) {
         logger: ctx.logger,
         dbFile: archiveDb,
         extraSnapshotDirs,
+        python: rt.python || 'python',
       })
       const files = (result.files || []).map((entry) => entry.file)
       log(ctx, 'info', `记忆已归档（${reason}）：${files.join('；')}`)
@@ -682,9 +854,14 @@ export async function apply(ctx, rawConfig) {
     }
   }
 
-  // ---- daily：手动触发词（睡觉）或 fish 工具调用 / 0.1.2 触发器 ----
+  // ---- daily：手动触发词（睡觉）、fish 工具调用或 0.1.2 触发器 ----
+  // 0.1.2：所有 daily 入口（定时/空闲/睡觉/fish 工具）都必须走 runDaily：
+  //  - 唯一的互斥锁 dailyRunning（不再有绕过锁的第二条 Python daily 路径）
+  //  - 统一的「退出码 0 但 data.error」失败判定
+  //  - 失败当天停止自动补跑（见 dailyAutoSuppressed），避免每 5 分钟重试 × 非事务整理
+  //    = 重复记忆节点 + 重复模型开销。
   let dailyRunning = false
-  // 0.1.3：lastDailyAt 与 meta.last_daily 统一用**本地裸时间**（YYYY-MM-DDTHH:MM:SS）。
+  // 0.1.2：lastDailyAt 与 meta.last_daily 统一用**本地裸时间**（YYYY-MM-DDTHH:MM:SS）。
   // 之前这里写的是 toISOString()（UTC），凌晨时段 slice(0,10) 会变成「前一天」，
   // ranToday() 永远 false → 定时任务每 30 秒重跑一次 daily。绝不要再改回 UTC。
   let lastDailyAt = null // 内存缓存（本地裸时间），重启后由 getStatus 回填
@@ -693,30 +870,79 @@ export async function apply(ctx, rawConfig) {
     const ms = lastDailyMs()
     return ms !== null && localDate(new Date(ms)) === localDate()
   }
-  let noticePending = null // 整理完成后待注入的会话轻提示
-  let lastDailyFailureAt = 0 // 0.1.3：daily 失败后的退避起点（避免 30 秒一轮猛敲）
-  const DAILY_RETRY_BACKOFF_MS = 5 * 60 * 1000
-  const runDaily = async (reason) => {
-    if (dailyRunning) return { ok: false, text: '已有整理任务进行中，本次跳过' }
-    dailyRunning = true
-    const result = await runCli(config, ['daily'], {
-      timeoutMs: Math.max(timeoutMs, 240000), cwd: rt.cwd, env: baseEnv, python: rt.python,
-    })
-    // 0.1.3：run_daily 在内部异常时返回 {"error": ...} 但 CLI 退出码仍是 0，
-    // 所以不能只看 result.ok——否则失败的一天会被当成「已整理」。
-    const dailyError = result.ok && result.data && result.data.error ? String(result.data.error) : ''
-    if (!result.ok || dailyError) {
-      dailyRunning = false
-      lastDailyFailureAt = Date.now()
-      const msg = dailyError || String(result.error ?? 'unknown error')
-      log(ctx, 'warn', `daily 失败（${reason}）: ${msg}`)
-      return { ok: false, text: msg }
-    }
+  // 整理完成后待注入的会话轻提示。0.1.2：不再只放进程内存——随 daily 成功
+  // 落库到 meta.pending_notice（Python 侧），turn 返回时带出，插件渲染成功后
+  // 调 notice clear 消费。插件重启后自动整理的完成提示不会丢。
+  let noticePending = null
+  // 0.1.2：自动触发（定时/空闲）失败记录。同一天内自动重试次数达到上限后，
+  // 当天不再自动补跑（等明天）；手动触发（睡觉/fish）不受限制。
+  // 落盘到 settings.json 的 lastAutoDailyFailure，重启后仍生效。
+  const DAILY_AUTO_MAX_ATTEMPTS = 1
+  let dailyFailureDay = null
+  let dailyFailureCount = 0
+  let dailyFailureReason = ''
+  const dailyAutoSuppressed = () => !autoDailyRetryAllowed(
+    dailyFailureDay, dailyFailureCount, localDate(), DAILY_AUTO_MAX_ATTEMPTS)
+  const isAutoReason = (reason) => reason.startsWith('空闲') || reason.startsWith('定时')
+  const noteAutoDailyFailure = (reason, message) => {
+    if (!isAutoReason(reason)) return
+    const today = localDate()
+    if (dailyFailureDay !== today) { dailyFailureDay = today; dailyFailureCount = 0 }
+    dailyFailureCount += 1
+    dailyFailureReason = message
     try {
+      const raw = bumpSettingsRev(readRuntimeSettings())
+      raw.lastAutoDailyFailure = { day: dailyFailureDay, at: localStamp(), count: dailyFailureCount, reason: dailyFailureReason }
+      writeRuntimeSettings(raw)
+    } catch { /* 落盘失败不影响主流程 */ }
+    log(ctx, 'warn', `daily 自动触发失败（${reason}，今日第 ${dailyFailureCount} 次）：今天不再自动重试，等明天（手动「睡觉」或 fish daily 仍可重试）`)
+  }
+  const clearAutoDailyFailure = () => {
+    dailyFailureDay = null
+    dailyFailureCount = 0
+    dailyFailureReason = ''
+    try {
+      const raw = bumpSettingsRev(readRuntimeSettings())
+      if (raw.lastAutoDailyFailure !== undefined) {
+        delete raw.lastAutoDailyFailure
+        writeRuntimeSettings(raw)
+      }
+    } catch { /* 忽略 */ }
+  }
+  /**
+   * 跑一次 daily 并归档。返回 { ok, text, daily?, archive?, archiveOk?, busy? }。
+   * ok=false 时 text 为失败原因；busy=true 表示已有整理在跑（本次跳过）。
+   */
+  const runDaily = async (reason) => {
+    if (dailyRunning) {
+      log(ctx, 'info', `daily 已有任务在跑，跳过本次（${reason}）`)
+      return { ok: false, busy: true, text: '已有整理任务进行中，本次跳过' }
+    }
+    dailyRunning = true
+    try {
+      const result = await runCli(config, ['daily'], {
+        timeoutMs: DAILY_TIMEOUT_MS, cwd: rt.cwd, env: baseEnv, python: rt.python,
+      })
+      // 0.1.2：run_daily 在内部异常时返回 {"error": ...} 但 CLI 退出码仍是 0，
+      // 所以不能只看 result.ok——否则失败的一天会被当成「已整理」。
+      const dailyError = result.ok && result.data && result.data.error ? String(result.data.error) : ''
+      // 0.1.2：Python 侧跨进程锁被另一个进程占用 → 这次只是跳过，不算失败、
+      // 不记入「今天自动失败」，也不归档。
+      if (result.ok && result.data && result.data.busy) {
+        log(ctx, 'info', `daily 正在另一个进程中运行（${reason}），本次跳过`)
+        return { ok: false, busy: true, text: String(result.data.error || '另一个进程正在整理') }
+      }
+      if (!result.ok || dailyError) {
+        const msg = dailyError || String(result.error ?? 'unknown error')
+        log(ctx, 'warn', `daily 失败（${reason}）: ${msg}`)
+        noteAutoDailyFailure(reason, msg)
+        return { ok: false, text: msg }
+      }
+      clearAutoDailyFailure()
       log(ctx, 'info', `daily 完成（${reason}），开始归档`)
       const archived = await archiveNow(`daily:${reason}`)
       if (!archived.ok) log(ctx, 'warn', `daily 后归档失败（${reason}）: ${archived.text}`)
-      // 0.1.3：以 Python 落库的 meta.last_daily 为准（同一份本地时间口径）；
+      // 0.1.2：以 Python 落库的 meta.last_daily 为准（同一份本地时间口径）；
       // Python 没写成功时退回本地时间戳，保证 ranToday 不会因缺失而反复触发。
       statusCache = null // 先作废缓存，确保读到的是本次 daily 写入的 last_daily
       let stamp = null
@@ -726,14 +952,31 @@ export async function apply(ctx, rawConfig) {
       } catch { /* 状态读取失败不阻断 */ }
       lastDailyAt = stamp || localStamp()
       // 自动触发（空闲/定时）的整理记录触发来源，供状态徽标显示
-      if (reason.startsWith('空闲') || reason.startsWith('定时')) {
-        const raw = readRuntimeSettings()
-        raw.lastAutoDaily = { at: lastDailyAt, reason }
-        writeRuntimeSettings(raw)
-        noticePending = { reason, at: lastDailyAt }
+      if (isAutoReason(reason)) {
+        try {
+          const raw = bumpSettingsRev(readRuntimeSettings())
+          raw.lastAutoDaily = { at: lastDailyAt, reason }
+          writeRuntimeSettings(raw)
+        } catch { /* 忽略 */ }
+        // 0.1.2：轻提示落库（meta.pending_notice），插件重启后下一轮仍能带出
+        try {
+          await runCli(config, ['notice', 'set', '--reason', reason, '--at', String(lastDailyAt)],
+            { timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python })
+        } catch { /* 提示失败不影响整理 */ }
       }
       statusCache = null // 整理完强制刷新状态缓存
-      return { ok: true, text: JSON.stringify({ daily: result.data, archive: archived.text, archiveOk: archived.ok }) }
+      return {
+        ok: true,
+        daily: result.data,
+        archive: archived.text,
+        archiveOk: archived.ok,
+        text: JSON.stringify({ daily: result.data, archive: archived.text, archiveOk: archived.ok }),
+      }
+    } catch (error) {
+      const msg = String((error && error.message) || error)
+      log(ctx, 'warn', `daily 异常（${reason}）: ${msg}`)
+      noteAutoDailyFailure(reason, msg)
+      return { ok: false, text: msg }
     } finally {
       dailyRunning = false
     }
@@ -741,15 +984,41 @@ export async function apply(ctx, rawConfig) {
 
   // ---- 0.1.2 整理触发器：空闲 + 定时（多任务）+ 补跑 ----
   let lastActivityAt = Date.now()
+  // 0.1.2：冷启动时先回填状态（last_daily / last_turn_at）再判断触发器，
+  // 不再依赖「5 秒内 getStatus 必须完成」的竞态。
+  let stateLoaded = false
+  const backfillState = async () => {
+    statusCache = null
+    const st = await getStatus()
+    if (!st) return false
+    if (st.last_daily) lastDailyAt = st.last_daily
+    if (st.last_turn_at) {
+      const ts = Date.parse(st.last_turn_at)
+      if (Number.isFinite(ts)) {
+        lastActivityAt = Math.min(lastActivityAt, ts)
+        if (ts > lastRealUserAt) lastRealUserAt = ts
+      }
+    }
+    stateLoaded = true
+    return true
+  }
   const dailyTick = async () => {
     try {
       if (dailyRunning) return
-      if (Date.now() - lastDailyFailureAt < DAILY_RETRY_BACKOFF_MS) return // 失败后冷却 5 分钟再试
+      if (!stateLoaded) {
+        const ok = await backfillState()
+        if (!ok) {
+          log(ctx, 'warn', '整理触发器：状态回填失败（status 读取失败），本轮跳过')
+          return
+        }
+      }
       const rt0 = effectiveRuntime()
       const t = rt0.triggers
       const onCount = [t.keyword.enabled, t.idle.enabled, t.scheduled.enabled]
         .filter(Boolean).length
       if (onCount === 0) return
+      // 0.1.2：今天自动触发已失败过 → 不再自动补跑（等明天），避免整夜重试
+      if (dailyAutoSuppressed()) return
       const now = Date.now()
       // 定时：任一到点（或错过且允许补跑）且该时刻之后未整理过 → 触发
       if (t.scheduled.enabled) {
@@ -774,14 +1043,22 @@ export async function apply(ctx, rawConfig) {
     }
   }
 
-  /** 子项锁命中检查：key 本身或其 JSON 子值被锁则返回锁定项名，否则 null。 */
-  const subLockHit = (key, value) => {
+  /** 子项锁命中检查：key 本身或其 JSON 子值被锁则返回锁定项名，否则 null。
+   *  0.1.2：子值锁只拦「真正要改的被锁子值」——新值与当前值相同的 slot 不算改动，
+   *  否则锁着 low 时连 med 都改不了。currentValue 是当前 params 表里的值（字符串）。 */
+  const subLockHit = (key, value, currentValue) => {
     if (isLocked(key)) return key
     if (key === 'recall_turn_slots') {
       try {
         const data = JSON.parse(String(value))
+        let cur = {}
+        try { cur = JSON.parse(String(currentValue || '{}')) } catch { cur = {} }
+        if (!cur || typeof cur !== 'object') cur = {}
         for (const slot of ['low', 'med', 'high', 'default']) {
-          if (slot in data && isLocked(`recall_turn_slots.${slot}`)) return `recall_turn_slots.${slot}`
+          if (!(slot in data)) continue
+          if (!isLocked(`recall_turn_slots.${slot}`)) continue
+          if (Number(data[slot]) === Number(cur[slot])) continue // 没变，不算改
+          return `recall_turn_slots.${slot}`
         }
       } catch { /* 非法 JSON 交给 CLI 范围校验拒绝 */ }
     }
@@ -814,13 +1091,19 @@ export async function apply(ctx, rawConfig) {
       return { ok: false, command: 'dafeiyu schedule', text: 'value 需要 JSON 对象（{keyword?,idle?,scheduled?}）' }
     }
     const cur = effectiveRuntime().triggers
+    const curLocks = effectiveRuntime().locks
+    // 0.1.2：提交的 tasks 与当前任务按稳定 id 对账（带 id 的沿用；没带 id 的旧客户端
+    // 优先继承同下标/同时间的当前任务 id）。锁挂在 id 上，删任务不会让锁错位。
+    const nextTasks = value.scheduled?.tasks !== undefined
+      ? reconcileScheduleTasks(value.scheduled.tasks, cur.scheduled.tasks)
+      : cur.scheduled.tasks
     const next = {
       keyword: { ...cur.keyword, ...(typeof value.keyword === 'object' ? value.keyword : {}) },
       idle: { ...cur.idle, ...(typeof value.idle === 'object' ? value.idle : {}) },
       scheduled: {
         ...cur.scheduled,
         ...(typeof value.scheduled === 'object' ? value.scheduled : {}),
-        tasks: normalizeScheduleTasks(value.scheduled?.tasks ?? cur.scheduled.tasks),
+        tasks: nextTasks,
       },
     }
     // 开关 + 锁门禁（按被修改的分区判断）
@@ -836,10 +1119,21 @@ export async function apply(ctx, rawConfig) {
     if (value.scheduled !== undefined) {
       if (!aiOn('schedule')) denies.push('定时整理（开关未开）')
       if (isLocked('schedule')) denies.push('定时整理（已锁定）')
-      const locks = readRuntimeSettings().locks ?? {}
       if (value.scheduled?.tasks !== undefined) {
+        // 逐个任务比对：新列表里出现、且不在当前列表里的 id 才允许新增；
+        // 当前存在的任务若被锁，它必须原样保留（同 id、同 time、同 enabled），
+        // 改时间/改启用/删掉它都算「修改被锁任务」→ 拒绝。
         next.scheduled.tasks.forEach((task, i) => {
-          if (locks[`schedule.${i}`]) denies.push(`定时任务 ${i + 1}（已锁定）`)
+          if (!curLocks[`schedule.${task.id}`]) return
+          const before = cur.scheduled.tasks.find((t) => t.id === task.id)
+          const unchanged = before && before.time === task.time && before.enabled === task.enabled
+          if (!unchanged) denies.push(`定时任务 ${i + 1}（${task.time}，已锁定）`)
+        })
+        // 被锁任务在当前列表里却从新列表里消失了 → 等同于删除被锁任务
+        cur.scheduled.tasks.forEach((task) => {
+          if (curLocks[`schedule.${task.id}`] && !next.scheduled.tasks.some((t) => t.id === task.id)) {
+            denies.push(`定时任务 ${task.time}（已锁定，不可删除）`)
+          }
         })
       }
     }
@@ -854,13 +1148,22 @@ export async function apply(ctx, rawConfig) {
     if (onCount === 0) {
       return { ok: false, command: 'dafeiyu schedule', text: '三个整理触发器至少必须开启一个，拒绝保存。' }
     }
-    const raw = readRuntimeSettings()
+    const raw = bumpSettingsRev(readRuntimeSettings())
     raw.triggers = next
+    // 0.1.2：清掉指向已删除任务的 schedule.<id> 锁，避免孤儿锁残留
+    raw.locks = pruneScheduleLocks({ ...(raw.locks || {}), ...curLocks }, next.scheduled.tasks)
     writeRuntimeSettings(raw)
     return { ok: true, command: 'dafeiyu schedule', text: JSON.stringify({ triggers: effectiveRuntime().triggers }, null, 2) }
   }
 
-  // ---- 每轮：取记忆并注入上下文（只对根会话、轮次第一步、真实用户消息） ----
+  // ---- 每轮：取记忆并注入上下文（只对根会话） ----
+  // 0.1.2：同一回合内 steering 进来的后续用户消息也进记忆——
+  //  - 每个 step 都把「本轮新出现的真实用户消息」追加进 pendingWrite 的 userText
+  //    （回合收尾的 write 不再只有第一步的文本）
+  //  - 后续消息同样走 turn 查询并注入
+  //  - 自来源消息（主动开口/注入快照）逐条剔除：同一 step 里混有她的消息时，
+  //    不再把用户的真话一起跳过（旧代码用 some() 一票否决整步）。
+  const turnUserSeen = new Map() // sessionId -> { turn, seen: Set<string> }
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
     if (!config.turnEnabled) return decision
@@ -868,22 +1171,55 @@ export async function apply(ctx, rawConfig) {
     const agent = payload.agent
     try {
       if (delegationDepthOf(agent) > 0) return decision
-      if (payload.step !== 1) return decision
-      // 她自己发起的消息（主动开口/注入）不当作「用户说了什么」
-      const selfSourced = payload.messages.some((m) => m?.source?.kind === SOURCE_KIND)
-      if (selfSourced) {
-        pendingWrite.delete(agent.session.id)
-        return decision
+      const sessionId = agent.session.id
+      const turn = payload.turn
+      // 只取真实用户消息：她的注入/主动开口（SOURCE_KIND）与助手消息不算
+      const realUser = (payload.messages || []).filter((m) => m
+        && m.role !== 'assistant' && m?.source?.kind !== SOURCE_KIND)
+      let seen = turnUserSeen.get(sessionId)
+      if (!seen || seen.turn !== turn) {
+        seen = { turn, seen: new Set() }
+        turnUserSeen.set(sessionId, seen)
       }
-      const userText = extractUserText(payload.messages)
-      if (!userText) return decision
+      const fresh = []
+      for (const m of realUser) {
+        const text = extractUserText([m])
+        if (!text) continue
+        const key = (m.id !== undefined && m.id !== null) ? `id:${m.id}` : `text:${text}`
+        if (seen.seen.has(key)) continue
+        seen.seen.add(key)
+        fresh.push(text)
+      }
+      if (fresh.length === 0) return decision
       lastActivityAt = Date.now()
+      lastRealUserAt = lastActivityAt
+      const freshText = fresh.join('\n')
+      // 触发词：第一步与后续消息都判断（本轮任意一句命中都算）
       if (effectiveRuntime().triggers.keyword.enabled
-        && isSleepText(config, userText, dataRoot)) {
-        sleepPending.set(agent.session.id, true)
+        && isSleepText(config, freshText, dataRoot)) {
+        sleepPending.set(sessionId, true)
       }
-      const result = await runCli(config, ['turn', '--query', userText], {
-        timeoutMs, cwd: rt.cwd, env: envFor(agent), python: rt.python,
+      // 0.1.3 主动开口闭环：牵挂开场白之后的第一条真实用户消息，判定是否被接住。
+      // 接住 → care resolved（落地）；没接住也不做任何事（交给 daily 的扫尾/降权）。
+      const careCheck = pendingCareCheck.get(sessionId)
+      if (careCheck) {
+        pendingCareCheck.delete(sessionId)
+        if (Date.now() - careCheck.at <= CARE_CHECK_WINDOW_MS) {
+          void runCli(config, ['care', 'check', '--text', freshText,
+            '--id', String(careCheck.careId)], {
+            timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python,
+          }).catch(() => { /* 闭环兜底：失败退回 daily 的 care_sweep */ })
+        }
+      }
+      // 先登记/追加回写内容：即使 turn 调用失败，用户说过的也要在收尾写回
+      const prior = pendingWrite.get(sessionId)
+      if (prior && prior.turn === turn) {
+        prior.userText = [prior.userText, freshText].filter(Boolean).join('\n')
+      } else {
+        pendingWrite.set(sessionId, { userText: freshText, turn, reply: '' })
+      }
+      const result = await runCli(config, ['turn', '--query', freshText], {
+        timeoutMs: TURN_TIMEOUT_MS, cwd: rt.cwd, env: envFor(agent), python: rt.python,
       })
       if (!result.ok || !result.data) {
         if (!result.ok) log(ctx, 'warn', `turn 调用失败，本轮跳过注入: ${result.error}`)
@@ -891,22 +1227,40 @@ export async function apply(ctx, rawConfig) {
       }
       let text = renderContext(result.data)
       if (!text) return decision
-      // 0.1.2 整理完成轻提示：自动整理后，下一轮自然带一句（可关、24h 内有效）
-      if (noticePending && effectiveRuntime().notices.chat) {
-        const { reason, at } = noticePending
+      // 0.1.2 整理完成轻提示：自动整理后，下一轮自然带一句（可关、24h 内有效）。
+      // 先拼进 text 并构造好消息，最后才消费 noticePending——构造消息这一步
+      // 若抛错，提示不会被白白清掉。
+      // 轻提示来源：本轮 turn 返回的 pending_notice（daily 成功时落库）；
+      // 兼容旧路径的进程内 noticePending。渲染成功后才通知 Python 清掉。
+      const pendingNotice = result.data.pending_notice || null
+      let noticeToConsume = null
+      const notice = pendingNotice || noticePending
+      if (notice && effectiveRuntime().notices.chat) {
+        const { reason, at } = notice
         if (Date.now() - Date.parse(at) < 24 * 3600 * 1000) {
           text += `\n（整理提示：${reason}整理已完成、记忆已归档。如自然，可在回复里带一句「今天的事整理好啦」，不必解释来源。）`
+          noticeToConsume = notice
         }
-        noticePending = null
       }
-      pendingWrite.set(agent.session.id, { userText, turn: payload.turn, reply: '' })
-      return {
+      if (notice) noticePending = null
+      const injected = {
         ...decision,
         messages: [...decision.messages, createUserMessage({
           content: [{ type: 'text', text }],
           source: { kind: SOURCE_KIND, form: 'snapshot', sections: [{ name: SOURCE_KIND, text }] },
         })],
       }
+      if (noticeToConsume) {
+        // 0.1.2：只有渲染并成功构造好注入消息之后才消费（Python 侧 turn 不再
+        // 自动清除 pending_notice）。这次 clear 是唯一的消费动作，失败最多让
+        // 同一提示在下一轮再带一次，不会丢。
+        void runCli(config, ['notice', 'clear'], {
+          timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python,
+        }).then((r) => {
+          if (!r.ok) log(ctx, 'warn', `整理提示消费失败（下次会再带一次）: ${r.error}`)
+        }).catch(() => { /* 清失败最多下次重复带一次 */ })
+      }
+      return injected
     } catch (error) {
       log(ctx, 'warn', `pre-step 注入异常: ${String(error)}`)
       return decision
@@ -915,53 +1269,67 @@ export async function apply(ctx, rawConfig) {
 
   // ---- 回合内：记录最后提交的助手消息（只暂存，回合收尾才成对写回） ----
   ctx.on('agent/assistant-stream', (payload) => {
-    if (!config.writeEnabled) return
-    const frame = payload.frame
-    if (frame?.type !== 'end') return
-    if (frame.outcome?.kind !== 'committed' || frame.outcome.eventType !== 'assistant/message') return
-    const agent = payload.agent
-    if (delegationDepthOf(agent) > 0) return
-    lastActivityAt = Date.now()
-    const entry = pendingWrite.get(agent.session.id)
-    if (!entry) return
+    // 0.1.2：emit 监听器里任何异常都不能抛回宿主调用点
     try {
+      if (!config.writeEnabled) return
+      const frame = payload.frame
+      if (frame?.type !== 'end') return
+      if (frame.outcome?.kind !== 'committed' || frame.outcome.eventType !== 'assistant/message') return
+      const agent = payload.agent
+      if (delegationDepthOf(agent) > 0) return
+      lastActivityAt = Date.now()
+      if (pendingWrite.has(agent.session.id)) lastRealUserAt = lastActivityAt
+      const entry = pendingWrite.get(agent.session.id)
+      if (!entry) return
       const event = agent.session.eventAt(frame.outcome.seq)
       const reply = event ? extractAssistantText(event.data) : ''
       if (!reply) return
-      // 中间消息（带工具调用的）会被后续最终回复覆盖：只保留最后提交的一条
-      pendingWrite.set(agent.session.id, { ...entry, reply, turn: frame.turn ?? entry.turn })
+      // 中间消息（带工具调用的）会被后续最终回复覆盖：只保留最后提交的一条。
+      // 0.1.2：宿主 AssistantStreamFrame 的 end 帧没有 turn 字段（只有 start 帧有），
+      // 回合号以 pre-step 登记的 entry.turn 为准，不再引用必为 undefined 的 frame.turn。
+      pendingWrite.set(agent.session.id, { ...entry, reply })
     } catch (error) {
-      log(ctx, 'warn', `write 暂存异常: ${String(error)}`)
+      log(ctx, 'warn', `assistant-stream 处理异常: ${String(error)}`)
     }
   })
 
   // ---- 回合收尾：写回短期缓冲；说了「睡觉」就跑 daily 并归档 ----
   ctx.on('agent/turn-stopping', (payload) => {
-    const agent = payload.agent
-    if (delegationDepthOf(agent) > 0) return
-    const entry = pendingWrite.get(agent.session.id)
-    const sleeping = sleepPending.get(agent.session.id) === true
-    if (sleeping) sleepPending.delete(agent.session.id)
-    if (!config.writeEnabled && !sleeping) return
-    const entryReady = entry !== undefined && entry.reply !== '' && entry.turn === payload.turn
-    if (entryReady) pendingWrite.delete(agent.session.id)
-    const writeDone = entryReady
-      ? runCli(config, ['write', '--session', String(agent.session.id),
-        '--user', entry.userText, '--assistant', entry.reply], {
-        timeoutMs, cwd: rt.cwd, env: envFor(agent), python: rt.python,
+    try {
+      const agent = payload.agent
+      if (delegationDepthOf(agent) > 0) return
+      const sessionId = agent.session.id
+      const entry = pendingWrite.get(sessionId)
+      const sleeping = sleepPending.get(sessionId) === true
+      if (sleeping) sleepPending.delete(sessionId)
+      turnUserSeen.delete(sessionId)
+      if (!config.writeEnabled && !sleeping) { pendingWrite.delete(sessionId); return }
+      const entryReady = entry !== undefined && entry.reply !== '' && entry.turn === payload.turn
+      if (entryReady) pendingWrite.delete(sessionId)
+      const writeDone = entryReady
+        ? runCli(config, ['write', '--session', String(sessionId),
+          '--user', entry.userText, '--assistant', entry.reply], {
+          timeoutMs, cwd: rt.cwd, env: envFor(agent), python: rt.python,
+        })
+        : Promise.resolve({ ok: true })
+      void writeDone.then(async (result) => {
+        if (!result.ok) log(ctx, 'warn', `write 回写失败: ${result.error}`)
+        // 归档只在 daily 之后做：daily 里已包含 archiveNow，这里不再触发
+        if (sleeping) await runDaily('睡觉')
+      }).catch((error) => {
+        log(ctx, 'warn', `write 回写异常: ${String(error)}`)
       })
-      : Promise.resolve({ ok: true })
-    void writeDone.then(async (result) => {
-      if (!result.ok) log(ctx, 'warn', `write 回写失败: ${result.error}`)
-      // 归档只在 daily 之后做：daily 里已包含 archiveNow，这里不再触发
-      if (sleeping) await runDaily('睡觉')
-    }).catch((error) => {
-      log(ctx, 'warn', `write 回写异常: ${String(error)}`)
-    })
+    } catch (error) {
+      log(ctx, 'warn', `turn-stopping 处理异常: ${String(error)}`)
+    }
   })
 
   // ---- 主动开口：按间隔先跑 pulse 生成开场白，再在空闲根会话里取走 ----
-  /** 0.1.3：唤醒失败时把已标记 sent 的开场白放回 pending（否则永久丢失）。 */
+  /**
+   * 0.1.2：唤醒失败时把已标记 sent 的开场白放回 pending（否则永久丢失）。
+   * 0.1.2：同时让 Python 回滚 pulse 已提交的计数（care.prompt_count / goals.drive_level），
+   * 反复失败不会把牵挂提前推到 3 次「resolved」或把目标 drive 反复清零。
+   */
   const requeueOutbox = async (id) => {
     if (!Number.isInteger(id)) return
     try {
@@ -969,6 +1337,9 @@ export async function apply(ctx, rawConfig) {
         timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python,
       })
       if (!r.ok) log(ctx, 'warn', `主动开口回滚失败（outbox #${id}）: ${r.error}`)
+      else if (r.data && r.data.rollback && r.data.rollback.error) {
+        log(ctx, 'warn', `主动开口计数回滚部分失败（outbox #${id}）: ${r.data.rollback.error}`)
+      }
     } catch (error) {
       log(ctx, 'warn', `主动开口回滚异常（outbox #${id}）: ${String(error)}`)
     }
@@ -989,6 +1360,11 @@ export async function apply(ctx, rawConfig) {
         content: [{ type: 'text', text }],
         source: { kind: SOURCE_KIND, form: 'notice', sections: [{ name: SOURCE_KIND, text }] },
       }))
+      // 0.1.3：牵挂开场白成功送出 → 登记闭环判定（下一条真实用户消息时检查）
+      // session 缺失（理论边缘）时直接跳过登记，绝不让闭环逻辑抛错。
+      if (Number.isInteger(result.data.care_id) && agent.session?.id !== undefined) {
+        pendingCareCheck.set(agent.session.id, { careId: result.data.care_id, at: Date.now() })
+      }
     } catch (error) {
       log(ctx, 'warn', `主动开口唤醒失败: ${String(error)}`)
       await requeueOutbox(result.data.id)
@@ -998,14 +1374,37 @@ export async function apply(ctx, rawConfig) {
   /** pulse 间隔（分钟级可调；fish 的 pulse_every 会改它，重启后回到配置值）。 */
   let pulseEveryMs = Math.max(60000, config.pulseEveryMs)
   let pulseTimer
+  let disposed = false // 0.1.2：卸载后 pulseTick 的 finally 不得再挂新定时器
+  // 0.1.2：pulse 互斥——定时 tick 与 fish 工具调用共用同一把锁与同一套超时
+  // （PULSE_TIMEOUT_MS）。旧实现里 fish 的 pulse 走通用 30s 超时、也不上锁，
+  // 慢模型下会被半路杀掉，或者和 tick 并发生成重复开场白。
+  let pulseRunning = false
+  const runPulse = async () => {
+    if (pulseRunning) return { ok: false, busy: true, error: '已有一次脉搏检查在进行中，本次跳过' }
+    pulseRunning = true
+    try {
+      writePulseActivity()
+      return await runCli(config, ['pulse'], {
+        timeoutMs: PULSE_TIMEOUT_MS, cwd: rt.cwd, env: {
+          ...baseEnv,
+          MEMAGENT_PULSE_ACTIVITY_FILE: PULSE_ACTIVITY_FILE,
+        }, python: rt.python,
+      })
+    } finally {
+      pulseRunning = false
+    }
+  }
   const pulseTick = async () => {
     try {
+      if (disposed) return
       if (config.proactiveEnabled) {
-        const pulsed = await runCli(config, ['pulse'], {
-          timeoutMs: Math.max(timeoutMs, 120000), cwd: rt.cwd, env: baseEnv, python: rt.python,
-        })
-        if (!pulsed.ok) log(ctx, 'warn', `pulse 失败: ${pulsed.error}`)
+        // 0.1.2：先同步最近一次真实用户活动时间，避免 write 异步落库慢时误判「很久没聊」
+        const pulsed = await runPulse()
+        if (disposed) return
+        if (!pulsed.ok && !pulsed.busy) log(ctx, 'warn', `pulse 失败: ${pulsed.error}`)
+        if (pulsed.busy) return
         for (const agent of ctx.agents?.list?.() ?? []) {
+          if (disposed) return
           try {
             await pollOutbox(agent)
           } catch (error) {
@@ -1016,8 +1415,10 @@ export async function apply(ctx, rawConfig) {
     } catch (error) {
       log(ctx, 'warn', `pulse 调度异常: ${String(error)}`)
     } finally {
-      pulseTimer = setTimeout(() => { void pulseTick() }, pulseEveryMs)
-      pulseTimer.unref?.()
+      if (!disposed) {
+        pulseTimer = setTimeout(() => { void pulseTick() }, pulseEveryMs)
+        pulseTimer.unref?.()
+      }
     }
   }
   const firstPulse = setTimeout(() => { void pulseTick() }, 8000)
@@ -1028,23 +1429,34 @@ export async function apply(ctx, rawConfig) {
   firstDailyTick.unref?.()
   const dailyTimer = setInterval(() => { void dailyTick() }, 30000)
   dailyTimer.unref?.()
-  // 重启回填：上次整理时间（补跑判断）、最后对话时间（空闲计时起点）
-  void getStatus().then((st) => {
-    if (!st) return
-    if (st.last_daily) lastDailyAt = st.last_daily
-    if (st.last_turn_at) {
-      const ts = Date.parse(st.last_turn_at)
-      if (Number.isFinite(ts)) lastActivityAt = Math.min(lastActivityAt, ts)
-    }
-  })
+  // 重启回填：上次整理时间（补跑判断）、最后对话时间（空闲计时起点）、
+  // 今天是否已经自动失败过（失败后当天不再自动补跑）。
+  void backfillState().then((ok) => {
+    if (!ok) return
+    try {
+      const f = readRuntimeSettings().lastAutoDailyFailure
+      if (f && f.day === localDate() && Number(f.count) >= 1) {
+        dailyFailureDay = f.day
+        dailyFailureCount = Number(f.count)
+        dailyFailureReason = String(f.reason || '')
+      }
+    } catch { /* 忽略 */ }
+  }).catch(() => { /* getStatus 内部已兜底 */ })
 
   ctx.on('agent/disposed', (payload) => {
-    pendingWrite.delete(payload.agent.id)
-    sleepPending.delete(payload.agent.id)
+    // 0.1.3 修复：这三个 Map 的键是 session.id（pre-step/turn-stopping 都用它），
+    // 旧代码删 agent.id 永远删不中，条目随会话数单调残留。优先按 session.id 删；
+    // 拿不到 session 时兜底删 agent.id（与冒烟测试的 fake agent 形状一致）。
+    const key = payload.agent?.session?.id ?? payload.agent?.id
+    pendingWrite.delete(key)
+    sleepPending.delete(key)
+    turnUserSeen.delete(key)
+    pendingCareCheck.delete(key)
   })
 
   // 插件卸载/重载时收尾，避免端口与定时器泄漏。
   ctx.effect(() => () => {
+    disposed = true
     clearTimeout(firstPulse)
     clearTimeout(pulseTimer)
     clearTimeout(firstDailyTick)
@@ -1109,7 +1521,19 @@ export async function apply(ctx, rawConfig) {
             }
           }
           const file = path.join(dataRoot, SLEEP_FILE)
-          const wanted = splitWords(args.words)
+          // 0.1.2：与插件页保存走同一套校验（writeSleepWordsFile）：每词 ≤20 字、
+          // 去重后最多 20 个；超出直接拒绝，不落盘。未知 mode 仍按 replace 处理。
+          const wantedRaw = splitWords(args.words)
+          const wanted = []
+          for (const w of wantedRaw) {
+            if (w.length > 20) {
+              return { ok: false, command: 'dafeiyu sleep_words', text: `触发词「${w.slice(0, 8)}…」太长：每个词最多 20 个字` }
+            }
+            if (!wanted.includes(w)) wanted.push(w)
+          }
+          if (wanted.length > 20) {
+            return { ok: false, command: 'dafeiyu sleep_words', text: '触发词最多 20 个' }
+          }
           const mode = String(args.mode || 'replace').toLowerCase()
           const header = [
             '# 大肥鱼 · 睡觉触发词',
@@ -1140,6 +1564,10 @@ export async function apply(ctx, rawConfig) {
                 command: 'dafeiyu sleep_words',
                 text: '触发词不能为空：请至少保留一个词，或用 op=sleep_words 且 words 留空来恢复默认。',
               }
+            }
+            // add 之后总数也可能超过 20：同样拒绝
+            if (next.length > 20) {
+              return { ok: false, command: 'dafeiyu sleep_words', text: `触发词最多 20 个（当前操作后会变成 ${next.length} 个）` }
             }
             fs.mkdirSync(dataRoot, { recursive: true })
             fs.writeFileSync(file, `${header}${next.join('\n')}\n`, 'utf8')
@@ -1191,7 +1619,16 @@ export async function apply(ctx, rawConfig) {
               text: `参数 ${key} 的「AI 可自行调整」开关未打开：AI 不能修改。可以告诉用户手动改，或请用户在插件页打开该项开关。`,
             }
           }
-          const lockHit = subLockHit(key, args.value)
+          // 0.1.2：读取当前值，子值锁只拦真正发生变化的被锁 slot（没变的不算改）
+          let curValue = ''
+          if (key === 'recall_turn_slots' && rt.python) {
+            const cur = await runCli(config, ['params', 'show'], {
+              timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python,
+            })
+            const row = Array.isArray(cur.data) ? cur.data.find((p) => p.key === key) : null
+            curValue = row ? String(row.value) : ''
+          }
+          const lockHit = subLockHit(key, args.value, curValue)
           if (lockHit !== null) {
             return {
               ok: false, command: 'dafeiyu params_set',
@@ -1221,23 +1658,61 @@ export async function apply(ctx, rawConfig) {
         if (args.op === 'schedule') {
           return scheduleOp(args)
         }
+        // 0.1.2：pulse 走 runPulse（互斥 + 150s 预算），不再用通用 30s 超时裸跑
+        if (args.op === 'pulse') {
+          const pulsed = await runPulse()
+          const command = 'memagent pulse'
+          if (pulsed.busy) return { ok: false, command, text: pulsed.error }
+          if (pulsed.ok) return { ok: true, command, text: JSON.stringify(pulsed.data, null, 2) }
+          return { ok: false, command, text: String(pulsed.error || 'unknown error') }
+        }
+        // 0.1.2：召回反馈（采纳 / 忽略 / 纠正）——纠正内容不能为空
+        if (args.op === 'recall_feedback') {
+          if (!Number.isInteger(args.id)) {
+            return { ok: false, command: 'memagent feedback', text: 'recall_feedback 需要整数 id 参数' }
+          }
+          if (!['adopted', 'ignored', 'corrected'].includes(String(args.verdict || ''))) {
+            return { ok: false, command: 'memagent feedback', text: 'verdict 必须是 adopted / ignored / corrected' }
+          }
+          if (args.verdict === 'corrected' && String(args.detail || '').trim() === '') {
+            return { ok: false, command: 'memagent feedback', text: 'verdict=corrected 时必须提供 detail（纠正后的内容）' }
+          }
+        }
+        // 0.1.3：钩子反馈闭环接线——此前只有 CLI 入口，钩子权重学习实际是断的
+        if (args.op === 'hook_feedback') {
+          if (!Number.isInteger(args.hook_id)) {
+            return { ok: false, command: 'memagent hook feedback', text: 'hook_feedback 需要整数 hook_id 参数' }
+          }
+          if (!['adopted', 'ignored'].includes(String(args.verdict || ''))) {
+            return { ok: false, command: 'memagent hook feedback', text: 'hook_feedback 的 verdict 必须是 adopted / ignored' }
+          }
+        }
         const build = TOOL_OPS[args.op]
         if (typeof build !== 'function') {
           return { ok: false, command: 'unknown op', text: `unknown op: ${args.op}` }
         }
+        // 0.1.2：fish 的 daily 复用 runDaily——同一条路径拿到互斥锁、data.error 检查、
+        // 归档与 lastDailyAt 回填；不再绕过 dailyRunning 直接起第二个 Python daily。
+        if (args.op === 'daily') {
+          const r = await runDaily('fish')
+          const command = 'memagent daily'
+          if (!r.ok) {
+            return {
+              ok: false, command,
+              text: r.busy ? `${r.text}（另一个 DSH 实例正在整理同一个库；等它结束后再试）` : r.text,
+            }
+          }
+          return {
+            ok: true, command,
+            text: JSON.stringify({ daily: r.daily, archive: r.archive, archiveOk: r.archiveOk }, null, 2),
+          }
+        }
         const cliArgs = build(args)
         const result = await runCli(config, cliArgs, {
-          timeoutMs: args.op === 'daily' ? Math.max(timeoutMs, 240000) : timeoutMs,
-          cwd: rt.cwd, env: baseEnv, python: rt.python,
+          timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python,
         })
         const command = ['memagent', ...cliArgs].join(' ')
-        if (result.ok) {
-          if (args.op === 'daily') {
-            const archived = await archiveNow('daily:fish')
-            return { ok: true, command, text: JSON.stringify({ daily: result.data, archive: archived.text }, null, 2) }
-          }
-          return { ok: true, command, text: JSON.stringify(result.data, null, 2) }
-        }
+        if (result.ok) return { ok: true, command, text: JSON.stringify(result.data, null, 2) }
         return { ok: false, command, text: String(result.error || 'unknown error') }
       },
     })
@@ -1355,6 +1830,7 @@ export async function apply(ctx, rawConfig) {
       }
       raw.archiveKeep = parsed.keep
     }
+    bumpSettingsRev(raw)
     writeRuntimeSettings(raw)
     return {
       ok: true, command: 'dafeiyu storage_update',
@@ -1408,13 +1884,17 @@ export async function apply(ctx, rawConfig) {
       const rh = await runCli(config, ['params', 'history', '--limit', '30'], { timeoutMs, cwd: rt.cwd, env: baseEnv, python: rt.python })
       if (rh.ok && Array.isArray(rh.data)) history = rh.data
     }
+    // 0.1.2：整理触发器状态也在变（daily 写 meta.last_daily / pending_notice），
+    // 状态读取失败时回退到上次缓存，避免整页 describe 失败。
+    const safeStatus = st || statusCache || null
     const rt0 = effectiveRuntime()
     const raw = readRuntimeSettings()
     const t = rt0.triggers
     return {
-      version: '0.1.2',
+      version: PKG_VERSION,
       triggersOn: [t.keyword.enabled, t.idle.enabled, t.scheduled.enabled].filter(Boolean).length,
       runtime: {
+        settingsRev: settingsRev(),
         saveLocations: rt0.saveLocations,
         archiveKeep: rt0.archiveKeep,
         triggers: t,
@@ -1428,11 +1908,13 @@ export async function apply(ctx, rawConfig) {
         pulseSavedMs: config.pulseEveryMs,
         lastAutoDaily: raw.lastAutoDaily ?? null,
         triggerFile: path.join(dataRoot, SLEEP_FILE),
-        keywordFromFile: fs.existsSync(path.join(dataRoot, SLEEP_FILE)),
-        // 0.1.3：当前真正生效的触发词（文件优先，否则插件配置）——UI 输入框显示这个
+        // 0.1.2：与 sleepWords() 的实际优先规则一致——文件存在且去注释后含有效词
+        // 才算「来自文件」；空文件/全注释文件实际回落到插件配置，不能显示成文件。
+        keywordFromFile: splitWords(readSleepFile(dataRoot)).length > 0,
+        // 0.1.2：当前真正生效的触发词（文件优先，否则插件配置）——UI 输入框显示这个
         effectiveSleepKeywords: sleepWords(config, dataRoot),
         defaultSleepKeywords: splitWords(config.sleepKeywords),
-        // 0.1.3：上次整理时间（本地裸时间）——供触发器/状态判断与 UI 显示
+        // 0.1.2：上次整理时间（本地裸时间）——供触发器/状态判断与 UI 显示
         lastDailyAt,
       },
       config: {
@@ -1456,7 +1938,12 @@ export async function apply(ctx, rawConfig) {
         pythonPath: config.pythonPath,
         cwd: config.cwd,
       },
-      status: st,
+      status: safeStatus,
+      dataVersions: {
+        settingsRev: settingsRev(),
+        lastDaily: st?.last_daily || null,
+        pendingNoticeAt: st?.pending_notice?.at || null,
+      },
       params,
       paramHistory: history,
     }
@@ -1492,11 +1979,37 @@ export async function apply(ctx, rawConfig) {
     }
     return { ok: true, value: { note: '配置已保存，插件正在重载' } }
   }
-  const bridgeSetRuntime = (value) => {
+  const bridgeSetRuntime = (value, baseRev) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
       return { ok: false, code: 'bad-runtime', message: 'value 需要 JSON 对象' }
     }
     const raw = readRuntimeSettings()
+    // 0.1.2：乐观并发——baseRev 与当前文件版本不一致说明期间有别的写入
+    // （AI 的 schedule set / storage_update，或另一个页面），拒绝本次保存。
+    // 只有「用户可改部分」真的和当前文件不同才需要拦截：若草稿本身与现状
+    // 一致（没有要改的），直接成功，不因版本号不同而误报冲突。
+    const sameAsCurrent = (() => {
+      const cur = effectiveRuntime()
+      const pick = (x) => JSON.stringify({
+        saveLocations: x.saveLocations, archiveKeep: x.archiveKeep, triggers: x.triggers,
+        notices: x.notices, aiAdjust: x.aiAdjust, locks: x.locks,
+      })
+      const wanted = { ...cur }
+      for (const k of ['saveLocations', 'archiveKeep', 'triggers', 'notices', 'aiAdjust', 'locks']) {
+        if (value[k] !== undefined) wanted[k] = value[k]
+      }
+      return pick(wanted) === pick(cur)
+    })()
+    const baseRevNum = Number(baseRev !== undefined ? baseRev : value.baseRev)
+    if (!sameAsCurrent && Number.isFinite(baseRevNum) && baseRevNum !== (Number(raw._rev) > 0 ? Number(raw._rev) : 0)) {
+      return {
+        ok: false, code: 'stale-runtime',
+        message: '设置已被其他操作（例如 AI 调整了触发器或存储位置）更新，请先放弃修改再重新编辑保存',
+      }
+    }
+    if (sameAsCurrent && Number.isFinite(baseRevNum) && baseRevNum !== (Number(raw._rev) > 0 ? Number(raw._rev) : 0)) {
+      return { ok: true, value: { note: '内容与当前设置一致，无需改动' } }
+    }
     if (value.saveLocations !== undefined) {
       const v = validateSaveLocations(value.saveLocations)
       if (!v.ok) return { ok: false, code: v.code, message: v.message }
@@ -1509,14 +2022,32 @@ export async function apply(ctx, rawConfig) {
       raw.archiveKeep = value.archiveKeep
     }
     if (value.triggers !== undefined) {
+      const curTrig = effectiveRuntime().triggers
+      const curLocks = effectiveRuntime().locks
+      const submittedTasks = value.triggers.scheduled?.tasks !== undefined
+        ? reconcileScheduleTasks(value.triggers.scheduled.tasks, curTrig.scheduled.tasks)
+        : curTrig.scheduled.tasks
+      // 0.1.2：被锁的定时任务必须原样保留（同 id、同 time、同 enabled）——
+      // 用户点保存也不能悄悄改掉/删掉自己锁住的任务；要改先解锁。
+      for (const [i, task] of submittedTasks.entries()) {
+        if (!curLocks[`schedule.${task.id}`]) continue
+        const before = curTrig.scheduled.tasks.find((t) => t.id === task.id)
+        if (!before || before.time !== task.time || before.enabled !== task.enabled) {
+          return { ok: false, code: 'task-locked', message: `定时任务 ${i + 1}（${before?.time || task.time}）已锁定，请先解锁再修改` }
+        }
+      }
+      for (const task of curTrig.scheduled.tasks) {
+        if (curLocks[`schedule.${task.id}`] && !submittedTasks.some((t) => t.id === task.id)) {
+          return { ok: false, code: 'task-locked', message: `定时任务 ${task.time} 已锁定，请先解锁再删除` }
+        }
+      }
       const merged = {
-        keyword: { ...effectiveRuntime().triggers.keyword, ...(value.triggers.keyword || {}) },
-        idle: { ...effectiveRuntime().triggers.idle, ...(value.triggers.idle || {}) },
+        keyword: { ...curTrig.keyword, ...(value.triggers.keyword || {}) },
+        idle: { ...curTrig.idle, ...(value.triggers.idle || {}) },
         scheduled: {
-          ...effectiveRuntime().triggers.scheduled,
+          ...curTrig.scheduled,
           ...(value.triggers.scheduled || {}),
-          tasks: normalizeScheduleTasks(value.triggers.scheduled?.tasks
-            ?? effectiveRuntime().triggers.scheduled.tasks),
+          tasks: submittedTasks,
         },
       }
       if (![merged.keyword.enabled, merged.idle.enabled, merged.scheduled.enabled].some(Boolean)) {
@@ -1525,10 +2056,9 @@ export async function apply(ctx, rawConfig) {
       raw.triggers = merged
     }
     if (value.sleepKeywords !== undefined) {
-      // 0.1.3：触发词也可随主「保存」一起提交——写 sleep-keywords.txt（文件优先、立即生效）。
+      // 0.1.2：触发词也可随主「保存」一起提交——写 sleep-keywords.txt（文件优先、立即生效）。
       const r = writeSleepWordsFile(value.sleepKeywords)
       if (!r.ok) return { ok: false, code: r.code || 'bad-keywords', message: r.message || '触发词不合法' }
-      raw.sleepKeywordsSaved = r.words
     }
     if (value.notices !== undefined) {
       const n = value.notices || {}
@@ -1551,8 +2081,13 @@ export async function apply(ctx, rawConfig) {
       for (const [key, val] of Object.entries(value.locks || {})) {
         if (val === true && /^[\w.#-]{1,64}$/.test(key)) next[key] = true
       }
-      raw.locks = next
+      // 0.1.2：清掉指向已删除任务的 schedule.<id> 锁
+      raw.locks = pruneScheduleLocks(next, raw.triggers?.scheduled?.tasks || effectiveRuntime().triggers.scheduled.tasks)
+    } else if (value.triggers !== undefined) {
+      // 任务列表变了但没提交 locks：同样清掉孤儿锁
+      raw.locks = pruneScheduleLocks(raw.locks || {}, raw.triggers.scheduled.tasks)
     }
+    bumpSettingsRev(raw)
     writeRuntimeSettings(raw)
     statusCache = null
     return { ok: true, value: { note: '运行时设置已保存，立即生效' } }
@@ -1597,9 +2132,9 @@ export async function apply(ctx, rawConfig) {
       },
     }
   }
-  /** 0.1.3：触发词保存——写 sleep-keywords.txt（文件优先，立即生效），返回生效词表。
+  /** 0.1.2：触发词保存——写 sleep-keywords.txt（文件优先，立即生效），返回生效词表。
    *  校验：去重、非空、每词 1~20 字、最多 20 个、不含逗号/空白（由 splitWords 切分）。 */
-  /** 0.1.3：触发词落盘（写 sleep-keywords.txt，文件优先、立即生效）。
+  /** 0.1.2：触发词落盘（写 sleep-keywords.txt，文件优先、立即生效）。
    *  校验：非空、每词 ≤20 字、最多 20 个、去重；返回 { ok, words } 或错误。 */
   const writeSleepWordsFile = (words) => {
     const list = Array.isArray(words) ? words : splitWords(words)
@@ -1642,7 +2177,7 @@ export async function apply(ctx, rawConfig) {
   }
   const bridgeMutate = async (body) => {
     switch (body?.op) {
-      case 'set-runtime': return bridgeSetRuntime(body.value)
+      case 'set-runtime': return bridgeSetRuntime(body.value, body.baseRev)
       case 'set-plugin-config': return bridgeSetPluginConfig(body.value)
       case 'set-param': return bridgeSetParam(body.key, body.value)
       case 'sync-now': return bridgeSyncNow()

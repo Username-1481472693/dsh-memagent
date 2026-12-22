@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import re
+import json
 import sqlite3
 from collections import Counter, deque
 from datetime import datetime
@@ -126,6 +127,7 @@ def _index_node(conn, node_id: int, content: str,
     conn.execute("DELETE FROM node_index WHERE node_id=?", (node_id,))
     counts = tokenize_counts(content)
     if not counts:
+        invalidate_corpus_stats(conn)
         return
     if has_tf is None:
         has_tf = "tf" in {row[1] for row in conn.execute("PRAGMA table_info(node_index)")}
@@ -137,6 +139,8 @@ def _index_node(conn, node_id: int, content: str,
         conn.executemany(
             "INSERT OR IGNORE INTO node_index(token, node_id) VALUES (?,?)",
             [(t, node_id) for t in counts])
+    # 0.1.2：索引变了 → BM25 语料统计缓存作废（与调用方同一连接/事务，随其提交）
+    invalidate_corpus_stats(conn)
 
 
 def refresh_node_index(node_id: int, db_path=DEFAULT_DB) -> None:
@@ -163,6 +167,8 @@ def rebuild_index(db_path=DEFAULT_DB) -> int:
         if has_tf:
             conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('index_tf_pending', '0')")
+        # 全量重建后清掉语料统计缓存，下一次 recall 按最新索引重算 N/dl/avgdl
+        invalidate_corpus_stats(conn)
         conn.commit()
         return conn.execute("SELECT COUNT(*) FROM node_index").fetchone()[0]
     finally:
@@ -290,6 +296,154 @@ def descendants(conn, node_id: int) -> list[int]:
                 seen.add(t)
                 frontier.append(t)
     return sorted(seen)
+
+
+def hyper_edges(conn, node_id: int) -> list[dict]:
+    """0.1.2：超边邻居。edges 表没有超边专表：一条 edge_type='hyper' 的边就是
+    「两个节点被随机激活（做梦）判定为有关联」的关系。只返回 status='active'
+    的超边（候选 candidate 尚未被确认，不参与召回）。
+
+    返回 [{edge_id, source_id, target_id, weight, other_id}]，other_id 是相对
+    node_id 的另一端。"""
+    rows = conn.execute(
+        "SELECT id, source_id, target_id, weight FROM edges "
+        "WHERE edge_type='hyper' AND status='active' "
+        "AND (source_id=? OR target_id=?) ORDER BY id",
+        (node_id, node_id)).fetchall()
+    out = []
+    for r in rows:
+        other = r["target_id"] if r["source_id"] == node_id else r["source_id"]
+        out.append({"edge_id": r["id"], "source_id": r["source_id"],
+                    "target_id": r["target_id"], "weight": float(r["weight"] or 1.0),
+                    "other_id": other})
+    return out
+
+
+def hyper_neighbors(conn, node_ids: list[int], limit: int = 5) -> list[dict]:
+    """给定一批已命中的节点，沿 active 超边找到另一端的 active 节点。
+
+    用于混合检索的「超边扩展」：被召回的节点如果有一条 active 超边连着一个
+    没被词面/价值通道选中的节点，就把那个节点也拉进来（排在正常命中之后、
+    按边权重降序，最多 limit 条）。这样「做梦」产生的关联才真正有用。"""
+    seen: set[int] = set()
+    found: list[dict] = []
+    for nid in node_ids or []:
+        for e in hyper_edges(conn, int(nid)):
+            other = int(e["other_id"])
+            if other in seen or other in (node_ids or []):
+                continue
+            row = conn.execute(
+                "SELECT * FROM nodes WHERE id=? AND status='active'", (other,)).fetchone()
+            if row is None:
+                continue
+            seen.add(other)
+            found.append({"id": other, "source": "node",
+                          "content": row["content"],
+                          "score": round(min(1.0, 0.5 + 0.1 * e["weight"]), 4),
+                          "confidence": float(row["confidence"]),
+                          "via": "hyper", "hyper_from": int(nid), "hyper_edge": e["edge_id"]})
+    found.sort(key=lambda x: (-x["score"], x["id"]))
+    return found[:max(0, int(limit))]
+
+
+def promote_hyper_edges(threshold: float = 0.7, db_path=DEFAULT_DB) -> list[int]:
+    """0.1.2：把「已经足够确定」的 hyper 候选升级为 active 超边。
+
+    做梦（dream）只会生成 status='candidate' 的 hyper 边。如果两端节点此后的
+    词面相似度仍然 ≥ threshold，或者两端都被反复召回（access_count 都 ≥ 3），
+    说明这个关联不是一次随机联想，daily 里把它升级为 active，之后召回就能沿
+    超边扩展。返回升级的 edge id 列表。"""
+    conn = db.connect(db_path)
+    try:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM edges WHERE edge_type='hyper' AND status='candidate'"
+        ).fetchall()]
+        promoted: list[int] = []
+        for e in rows:
+            a = conn.execute("SELECT id, content, access_count, status FROM nodes WHERE id=?",
+                             (e["source_id"],)).fetchone()
+            b = conn.execute("SELECT id, content, access_count, status FROM nodes WHERE id=?",
+                             (e["target_id"],)).fetchone()
+            if a is None or b is None or a["status"] != "active" or b["status"] != "active":
+                continue
+            sim = max(similarity(a["content"], b["content"]),
+                      similarity(b["content"], a["content"]))
+            both_hot = int(a["access_count"] or 0) >= 3 and int(b["access_count"] or 0) >= 3
+            if sim >= threshold or both_hot:
+                conn.execute(
+                    "UPDATE edges SET status='active', weight=? WHERE id=?",
+                    (round(max(0.5, min(1.0, sim if sim > 0 else 0.6)), 4), e["id"]))
+                conn.execute(
+                    "INSERT INTO node_events(node_id, event, detail, created_at) "
+                    "VALUES (?,?,?,?)",
+                    (e["source_id"], "hyper_promote",
+                     f"edge#{e['id']} -> #{e['target_id']} sim={sim:.2f}", _now_iso()))
+                promoted.append(e["id"])
+        conn.commit()
+        return promoted
+    finally:
+        conn.close()
+
+
+def record_recall_feedback(node_id: int, verdict: str, detail: str = "",
+                           db_path=DEFAULT_DB) -> dict:
+    """0.1.2：召回反馈闭环。verdict ∈ adopted / ignored / corrected。
+
+    - adopted：importance 上调（×1.05，封顶 1.0），写 recall_feedback 事件；
+    - ignored：importance 下调（×0.95，下限 0.05），节点保留但以后更难被价值通道选中；
+    - corrected：必须带 detail（纠正后的内容）。旧内容固化进版本链（reason='correct'),
+      新内容写回 nodes 并刷新倒排索引，同时把 importance 恢复为至少原值。
+    """
+    from . import consolidate as _consolidate
+    verdict = str(verdict or "").strip().lower()
+    if verdict not in ("adopted", "ignored", "corrected"):
+        raise ValueError("verdict 必须是 adopted/ignored/corrected")
+    node = get_node(node_id, db_path=db_path)
+    if node is None:
+        raise ValueError(f"node #{node_id} 不存在")
+    if verdict == "corrected":
+        new_content = str(detail or "").strip()
+        if not new_content:
+            raise ValueError("corrected 反馈必须提供 detail（纠正后的内容）")
+        if new_content == node["content"]:
+            raise ValueError("纠正内容与原内容相同，无需纠正")
+        _consolidate._record_version(db_path, node, new_content, "correct")
+        conn = db.connect(db_path)
+        try:
+            conn.execute("UPDATE nodes SET content=?, confidence=? WHERE id=?",
+                         (new_content, min(1.0, float(node["confidence"]) + 0.1), node_id))
+            conn.execute(
+                "INSERT INTO node_events(node_id, event, detail, created_at) "
+                "VALUES (?,?,?,?)",
+                (node_id, "correct", f"user correction: {new_content[:80]}", _now_iso()))
+            conn.commit()
+        finally:
+            conn.close()
+        refresh_node_index(node_id, db_path=db_path)
+        new_imp = float(node["importance"])
+    else:
+        factor = 1.05 if verdict == "adopted" else 0.95
+        new_imp = max(0.05, min(1.0, float(node["importance"]) * factor))
+        conn = db.connect(db_path)
+        try:
+            conn.execute("UPDATE nodes SET importance=? WHERE id=?", (new_imp, node_id))
+            conn.execute(
+                "INSERT INTO node_events(node_id, event, detail, created_at) "
+                "VALUES (?,?,?,?)",
+                (node_id, f"feedback_{verdict}", str(detail or "")[:200], _now_iso()))
+            conn.commit()
+        finally:
+            conn.close()
+    conn = db.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO recall_feedback(node_id, verdict, detail, created_at) "
+            "VALUES (?,?,?,?)",
+            (node_id, verdict, str(detail or "")[:500], _now_iso()))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"node_id": node_id, "verdict": verdict, "importance": round(new_imp, 4)}
 
 
 # 兼容旧名（历史内部调用）
@@ -422,21 +576,30 @@ def _lexical_rank(conn, q_counts: Counter[str], k1: float, b: float,
     """BM25 词面通道：返回按 BM25 降序的 (node_id, score) Top-K。
 
     兼容旧库（node_index 尚无 tf 列时按词频 1 退化），迁移前的库也能安全查询。
+    0.1.2：语料统计（N / dl / avgdl）优先读 meta 里的缓存，没有缓存才全表扫
+    一次并写回；节点增删改时缓存会被 invalidate_corpus_stats 清掉。
     """
     q_tokens = [t for t in q_counts if q_counts[t] > 0]
     if not q_tokens:
         return []
     cols = {row[1] for row in conn.execute("PRAGMA table_info(node_index)")}
     has_tf = "tf" in cols
-    N = conn.execute("SELECT COUNT(DISTINCT node_id) FROM node_index").fetchone()[0] or 1
-    if has_tf:
-        dl_rows = conn.execute(
-            "SELECT node_id, SUM(tf) AS dl FROM node_index GROUP BY node_id").fetchall()
+    stats = _load_corpus_stats(conn)
+    if stats is None:
+        N = conn.execute("SELECT COUNT(DISTINCT node_id) FROM node_index").fetchone()[0] or 1
+        if has_tf:
+            dl_rows = conn.execute(
+                "SELECT node_id, SUM(tf) AS dl FROM node_index GROUP BY node_id").fetchall()
+        else:
+            dl_rows = conn.execute(
+                "SELECT node_id, COUNT(*) AS dl FROM node_index GROUP BY node_id").fetchall()
+        dl = {row["node_id"]: int(row["dl"]) for row in dl_rows}
+        avgdl = sum(dl.values()) / len(dl) if dl else 1.0
+        _save_corpus_stats(conn, {"N": N, "avgdl": avgdl, "dl": dl})
     else:
-        dl_rows = conn.execute(
-            "SELECT node_id, COUNT(*) AS dl FROM node_index GROUP BY node_id").fetchall()
-    dl = {row["node_id"]: int(row["dl"]) for row in dl_rows}
-    avgdl = sum(dl.values()) / len(dl) if dl else 1.0
+        N = int(stats.get("N") or 1)
+        dl = stats.get("dl") or {}
+        avgdl = float(stats.get("avgdl") or 1.0)
     ph = ",".join("?" * len(q_tokens))
     df = {row["token"]: row["df"] for row in conn.execute(
         f"SELECT token, COUNT(*) AS df FROM node_index WHERE token IN ({ph}) "
@@ -457,6 +620,83 @@ def _lexical_rank(conn, q_counts: Counter[str], k1: float, b: float,
         qpart = qtf * (k1 + 1) / (qtf + k1)
         scores[row["node_id"]] = scores.get(row["node_id"], 0.0) + idf * doc * qpart
     return sorted(scores.items(), key=lambda x: -x[1])[:top_k]
+
+
+# ---- 0.1.2：BM25 语料统计缓存（meta['bm25_corpus_stats']）----
+# 旧实现每次查询都 GROUP BY node_id 全表扫 node_index 算 dl/avgdl；节点多时
+# 每轮 recall 都要重复付这笔 O(索引行数) 的开销。缓存写入 meta，索引变化时清掉。
+_CORPUS_STATS_KEY = "bm25_corpus_stats"
+
+
+def _load_corpus_stats(conn) -> dict | None:
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key=?",
+                           (_CORPUS_STATS_KEY,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None:
+        return None
+    try:
+        data = json.loads(row["value"])
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("dl"), dict):
+        return None
+    return data
+
+
+def _save_corpus_stats(conn, stats: dict) -> None:
+    try:
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_CORPUS_STATS_KEY, json.dumps(stats, ensure_ascii=False)))
+    except sqlite3.OperationalError:
+        pass  # meta 缺失（极老库）时缓存不可用，退化为每次重算
+
+
+def invalidate_corpus_stats(conn=None, db_path=None) -> None:
+    """索引/节点变化后让 BM25 语料统计缓存失效（下次查询重算）。"""
+    own = conn is None
+    if own:
+        conn = db.connect(db_path or DEFAULT_DB)
+    try:
+        conn.execute("DELETE FROM meta WHERE key=?", (_CORPUS_STATS_KEY,))
+        if own:
+            conn.commit()
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        if own:
+            conn.close()
+
+
+def _sim_map_from_index(conn, q_tokens: set[str]) -> dict[int, float] | None:
+    """0.1.3：用倒排索引批量算查询对 active 节点的覆盖率（sim）。
+
+    替代「每个节点各调一次 similarity(query, content)」——旧实现每次调用都重新
+    分词 query 与节点内容，价值通道因此对 N 个节点做 N 次分词。node_index 与
+    similarity 同源（都由 tokenize_counts 产出），重叠词数 / |查询词集合| 即等价
+    于 similarity 的覆盖率。返回：
+      - dict(node_id -> sim)：正常（含空 dict = 索引存在但无任何重叠，全部 sim=0）；
+      - None：索引尚未建立（空表），调用方退回按内容分词的旧路径。
+    """
+    if not q_tokens:
+        return {}
+    toks = list(q_tokens)
+    ph = ",".join("?" * len(toks))
+    rows = conn.execute(
+        f"SELECT i.node_id, COUNT(DISTINCT i.token) AS ov "
+        f"FROM node_index i JOIN nodes n ON n.id = i.node_id AND n.status='active' "
+        f"WHERE i.token IN ({ph}) GROUP BY i.node_id", toks).fetchall()
+    if rows:
+        qn = len(q_tokens)
+        return {row["node_id"]: row["ov"] / qn for row in rows}
+    # 无命中：区分「无重叠」与「索引未建」
+    n_indexed = conn.execute("SELECT COUNT(*) FROM node_index").fetchone()[0]
+    if n_indexed:
+        return {}
+    return None
 
 
 def recall(query: str, context: list[str] | None = None, limit: int | None = None,
@@ -523,11 +763,20 @@ def recall(query: str, context: list[str] | None = None, limit: int | None = Non
         # ---- 通道一：词面 BM25 ----
         q_counts = tokenize_counts(query)
         lexical = _lexical_rank(conn, q_counts, k1, b, top_k=50)
+        # 语料统计缓存首次写入（_save_corpus_stats 只写不提交）在这里落盘，
+        # 与后面的访问计数写回共用一次 commit。
+        conn.commit()
 
         # ---- 通道二：价值（全体 active 节点，sim=0 也不丢弃）----
+        # 0.1.3：查询词集合只算一次；sim 走倒排索引批量计算，避免逐节点重复分词。
+        q_set = set(q_counts.keys())
+        sim_map = _sim_map_from_index(conn, q_set)
         value_items: list[dict] = []
-        for r in conn.execute("SELECT * FROM nodes WHERE status='active'").fetchall():
-            sim = similarity(query, r["content"])
+        value_rows: list[sqlite3.Row] = conn.execute(
+            "SELECT * FROM nodes WHERE status='active'").fetchall()
+        for r in value_rows:
+            sim = sim_map.get(r["id"], 0.0) if sim_map is not None \
+                else similarity(query, r["content"])
             last_access = _parse_dt(r["last_access"])
             created_at = _parse_dt(r["created_at"])
             anchor = last_access or created_at
@@ -546,6 +795,9 @@ def recall(query: str, context: list[str] | None = None, limit: int | None = Non
                 "id": r["id"], "source": "node",
                 "content": r["content"], "score": round(score, 4),
                 "confidence": float(r["confidence"]),
+                # 0.1.3：带上显著度字段，供超边联想锚点判定（不影响原有键）
+                "importance": float(r["importance"]),
+                "emotion_arousal": float(r["emotion_arousal"]),
             }
             if bb is not None:
                 item["boosted"] = True
@@ -610,14 +862,50 @@ def recall(query: str, context: list[str] | None = None, limit: int | None = Non
             item = dict(fused_item[key])
             item["score"] = round(score, 4)
             nodes_ordered.append(item)
-        result = (reserved + nodes_ordered)[:limit]
+        # ---- 0.1.2：超边扩展（做梦产出的 active 超边第一次有了消费者）----
+        # 锚点是「词面通道命中了的节点」：只有查询确实打中某个记忆时才带出它的
+        # 超边邻居，而不是对任何一次召回的高价值常驻节点都无条件联想。
+        # 没被正常通道选中的 active 邻居作为「联想」占位：最多 2 席，从正常
+        # 节点席位的末尾借（不挤掉 turns 的固定席位）。候选超边不参与。
+        capacity = max(0, limit - len(reserved))
+        normal_nodes = nodes_ordered[:capacity]
+        anchor_ids = [nid for nid, _ in lexical if nid in node_by_id]
+        # 0.1.3：锚点放宽——高显著节点（importance≥0.8 或 emotion_arousal≥0.8）
+        # 即使没被词面打中也作为联想锚点。做梦连起来的「重要的事」不该只靠查询
+        # 恰好撞上词面才有机会被带出；锚点上限 3，只沿 active 超边扩展，开销有界。
+        if len(anchor_ids) < 3:
+            _seen_anchor = set(anchor_ids)
+            for it in value_items:
+                if len(anchor_ids) >= 3:
+                    break
+                if it["id"] in _seen_anchor:
+                    continue
+                if it["importance"] >= 0.8 or it["emotion_arousal"] >= 0.8:
+                    anchor_ids.append(it["id"])
+                    _seen_anchor.add(it["id"])
+        hyper_add: list[dict] = []
+        if anchor_ids and capacity > 0:
+            try:
+                hyper_hits = hyper_neighbors(conn, anchor_ids, limit=2)
+            except sqlite3.OperationalError:
+                hyper_hits = []
+            have = set(it["id"] for it in normal_nodes)
+            hyper_add = [h for h in hyper_hits if h["id"] not in have][:2]
+            if hyper_add:
+                # 借位：给联想腾出席位（优先保留排名靠前的正常节点）
+                normal_nodes = normal_nodes[:max(0, capacity - len(hyper_add))]
+        result = (reserved + normal_nodes + hyper_add)[:limit]
 
-        # 写回被召回节点的访问计数与 retention 衰减；
-        # 仅低置信节点标记「待失真重构」（选择性标记，防每日全量重写）
+        # 0.1.2：写回被召回节点的访问计数与 retention 衰减（仅 source='node'）。
+        # 不再对每个命中节点单独 SELECT 一次：直接用 value_rows 里已有的节点行
+        # 重算 retention，消除 N+1 查询。
+        # 仅低置信节点标记「待失真重构」（选择性标记，防每日全量重写）。
+        row_by_id = {r["id"]: r for r in value_rows}
+        now_iso = _now_iso()
         for it in result:
             if it["source"] != "node":
                 continue
-            r = conn.execute("SELECT * FROM nodes WHERE id=?", (it["id"],)).fetchone()
+            r = row_by_id.get(it["id"])
             if r is None:
                 continue
             retention = compute_retention(
@@ -629,7 +917,7 @@ def recall(query: str, context: list[str] | None = None, limit: int | None = Non
                 "UPDATE nodes SET last_access=?, access_count=access_count+1, retention=?, "
                 "pending_reconstruct=? "
                 "WHERE id=?",
-                (_now_iso(), retention, mark, it["id"]),
+                (now_iso, retention, mark, it["id"]),
             )
         conn.commit()
         return result
@@ -769,6 +1057,26 @@ def recall_with_affect(query: str, context: list[str] | None = None,
         pending_intents = _sys.take_pending_intents(limit=inject_n, db_path=db_path)
     except Exception:
         pending_intents = []
+    # 0.1.2：确定性身份事实进入每轮上下文（此前只存库、只有 fish facts 能查，
+    # 从没被注入过）。它们优先级最高，由插件渲染在记忆之前单列。
+    try:
+        identity_facts = _sys.list_facts(db_path=db_path)
+    except Exception:
+        identity_facts = []
+    # 0.1.2：整理完成待注入的轻提示（meta.pending_notice）。由 daily 成功时写入，
+    # 随 turn 返回给插件；插件渲染成功后调 notice clear 消费。落库后插件重启不丢。
+    pending_notice = None
+    try:
+        _nconn = db.connect(db_path)
+        try:
+            _nrow = _nconn.execute(
+                "SELECT value FROM meta WHERE key='pending_notice'").fetchone()
+        finally:
+            _nconn.close()
+        if _nrow is not None:
+            pending_notice = json.loads(_nrow["value"])
+    except Exception:
+        pending_notice = None
 
     return {
         "memory": items,
@@ -787,6 +1095,8 @@ def recall_with_affect(query: str, context: list[str] | None = None,
         "active_goals": active_goals,
         "latest_reflection": latest_reflection,
         "pending_intents": pending_intents,
+        "identity_facts": identity_facts,
+        "pending_notice": pending_notice,
     }
 
 
