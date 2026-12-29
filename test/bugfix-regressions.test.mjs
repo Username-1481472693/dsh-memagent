@@ -109,7 +109,8 @@ async function main() {
       ].join('\n')))
       assert.equal(out.meta.last_daily, '2026-12-20T23:30:00', 'replace 导入应恢复 last_daily')
       assert.equal(out.meta['goals_evaluated:2026-12-20'], 'x')
-      assert.equal(out.meta.schema_version, '10', 'schema_version 不被快照覆盖')
+      assert.notEqual(out.meta.schema_version, '1', 'schema_version 不被快照覆盖（快照里是 1）')
+      assert.equal(out.meta.schema_version, '11', 'schema_version 保持本机当前版本（0.1.4 = 11）')
       assert.equal(out.stats_meta, 2)
     }
 

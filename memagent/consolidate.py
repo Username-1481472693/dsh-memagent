@@ -1734,6 +1734,15 @@ def run_daily(now: datetime | None = None, db_path=DEFAULT_DB,
         # 步骤5.56 倒排索引全量重建（增量维护的兜底，防漂移）
         step = "index"
         summary["index_rebuilt"] = memory.rebuild_index(db_path=db_path)
+        # 步骤5.57 可选向量回填（0.1.4）：内容变更或尚未向量化的 active 节点批量补向量；
+        # 只在产生向量的档位（openai/local/宿主 embedding）工作，整次 daily 只加载一次本地模型。
+        # 失败不影响整理主流程（向量缺失只是少一路召回信号）。
+        step = "reembed"
+        try:
+            from . import embed as _embed
+            summary["reembed"] = _embed.reembed(db_path=db_path)
+        except Exception as e:  # noqa: BLE001 —— 向量回填失败不阻断 daily
+            summary["reembed"] = {"error": f"{type(e).__name__}: {e}"}
         # 步骤5.6 钩子卫生：休眠降权 + 临时意图判定/升级（阶段二机制接线）
         step = "hooks_hygiene"
         summary["hooks_hygiene"] = _hooks_hygiene(now=now, db_path=db_path)

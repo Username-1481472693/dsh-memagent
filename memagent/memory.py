@@ -144,12 +144,19 @@ def _index_node(conn, node_id: int, content: str,
 
 
 def refresh_node_index(node_id: int, db_path=DEFAULT_DB) -> None:
-    """节点内容变更后刷新其倒排索引（add/merge/reconstruct/root_revise 共用）。"""
+    """节点内容变更后刷新其倒排索引（add/merge/reconstruct/root_revise 共用）。
+
+    0.1.4：内容变了向量就失效——同一事务里把 embedding 三列清空，交给 daily 的
+    reembed 步骤（或手动「重建向量」）批量重算，不在写树路径上同步调向量后端。
+    """
     conn = db.connect(db_path)
     try:
         row = conn.execute("SELECT id, content FROM nodes WHERE id=?", (node_id,)).fetchone()
         if row is not None:
             _index_node(conn, node_id, row["content"])
+            conn.execute(
+                "UPDATE nodes SET embedding=NULL, embedding_model=NULL, embedding_dim=NULL "
+                "WHERE id=?", (node_id,))
         conn.commit()
     finally:
         conn.close()
@@ -733,6 +740,8 @@ def recall(query: str, context: list[str] | None = None, limit: int | None = Non
     rrf_k = _sys.get_param_float("rrf_k", 60.0, db_path=db_path)
     w_lex = _sys.get_param_float("rrf_w_lex", 0.5, db_path=db_path)
     w_value = _sys.get_param_float("rrf_w_value", 0.5, db_path=db_path)
+    # 0.1.4：语义通道权重（默认 0 = 关闭；档位/端点由环境变量 MEMAGENT_EMBED_* 决定）
+    w_sem = _sys.get_param_float("rrf_w_sem", 0.0, db_path=db_path)
     slots_cfg = _sys.get_param_json(
         "recall_turn_slots", {"low": 1, "med": 2, "high": 3, "default": 2},
         db_path=db_path) or {}
@@ -842,9 +851,41 @@ def recall(query: str, context: list[str] | None = None, limit: int | None = Non
             })
 
         # ---- RRF 融合（按名次）：score = Σ w/(k+rank) ----
-        # 词面/价值两通道融合；turns 是独立固定名额通道，不参与名次竞争。
+        # 词面/价值/（可选）语义三通道融合；turns 是独立固定名额通道，不参与名次竞争。
         lex_ranked = [node_by_id[nid] for nid, _ in lexical if nid in node_by_id]
+        # ---- 0.1.4：可选语义通道（第 3 通道）----
+        # 向量档（openai / local / 宿主提供 embedding 的 dsh）：查询向量化 → 对有向量的
+        # active 节点做余弦 Top-50。dsh 档的「模型打分」：把词面/价值两路挑出的候选编号
+        # 列给当前模型打 0~1 相关分（weak 策略：词面命中已满则不调用）。任何失败都只是
+        # 没有这一路信号，recall 退回两通道；权重为 0 时连后端都不碰。
+        sem_ranked: list[dict] = []
+        if w_sem > 0:
+            from . import embed as _embed
+            sem_backend = _embed.backend()
+            sem_hits: list[tuple[int, float]] = []
+            if _embed.produces_vectors(sem_backend):
+                q_vecs = _embed.embed_texts([query], db_path=db_path)
+                q_vec = q_vecs[0] if q_vecs and q_vecs[0] else None
+                if q_vec is not None:
+                    sem_hits = [(h["id"], h["score"]) for h in _embed.cosine_top_k(conn, q_vec, k=50)
+                                if float(h["score"]) > 0]
+            elif sem_backend == "dsh" and _embed.llm_scoring_enabled():
+                need = _embed.llm_trigger() == "always" or len(lexical) < limit_max
+                if need:
+                    cap = _embed.llm_candidates()
+                    pool: dict[int, str] = {}
+                    for it in lex_ranked + value_items:
+                        pool.setdefault(it["id"], str(it["content"]))
+                    cands = [{"id": i, "content": c} for i, c in list(pool.items())[:cap]]
+                    scores = _embed.semantic_scores(query, cands, db_path=db_path)
+                    if scores:
+                        sem_hits = sorted(
+                            ((nid, float(s)) for nid, s in scores.items() if float(s) > 0),
+                            key=lambda x: -x[1])[:50]
+            sem_ranked = [node_by_id[nid] for nid, _ in sem_hits if nid in node_by_id]
         channels = [(lex_ranked, w_lex), (value_items, w_value)]
+        if sem_ranked:
+            channels.append((sem_ranked, w_sem))
         fused_score: dict[str, float] = {}
         fused_item: dict[str, dict] = {}
         for ranked, w in channels:

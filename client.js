@@ -46,6 +46,16 @@ window.__ModuleLoader__.load({
       主动开口: 'Proactive speech', 记忆检索调优: 'Memory recall tuning',
       记忆机制参数: 'Memory mechanics', 模型端点: 'Model endpoint', 运行环境: 'Runtime',
       全部引擎参数: 'All engine parameters', 帮助说明: 'Help',
+      语义检索: 'Semantic recall', 语义来源: 'Semantic source', 可选: 'optional',
+      'DSH 模型服务': 'DSH model service', 'OpenAI 兼容端点': 'OpenAI-compatible endpoint',
+      本地模型: 'Local model', 语义权重: 'Semantic weight', 测试连接: 'Test',
+      重建向量: 'Rebuild vectors', 用当前模型给候选记忆打分: 'Score candidates with the current model',
+      打分时机: 'When to score', 候选条数: 'Candidates', 词面不足时: 'When lexical hits are few',
+      每轮: 'Every turn', 测试打分: 'Test scoring', 端点地址: 'Endpoint URL', 接口密钥: 'API key',
+      'embedding 模型': 'embedding model', 本地模型名: 'local model name', 依赖状态: 'Dependencies',
+      档位: 'backend', 已向量化: 'vectored', 维: 'dims', 上次重建: 'last rebuild',
+      不产生向量: 'no vectors', 测试通过: 'test passed', 测试失败: 'test failed',
+      引擎状态: 'engine', 最近错误: 'last error', 空: 'empty',
       保存: 'Save', 放弃修改: 'Discard', 有未保存的修改: 'Unsaved changes',
       立即导出同步: 'Export / sync now', 添加任务: 'Add task', 添加副本位置: 'Add copy location',
       删除: 'Delete', 启用: 'Enabled', 已锁定: 'Locked', 解锁: 'Unlock',
@@ -128,6 +138,166 @@ window.__ModuleLoader__.load({
       return h('div', { className: `dm-toast ${kind || 'ok'}` }, msg)
     }
 
+    /** 0.1.4：分段选择器（档位这类互斥单选用它，比下拉更直观）。 */
+    function Seg({ options, value, onChange, disabled }) {
+      return h('div', { className: 'dm-seg' }, options.map((o) => h('button', {
+        key: o.value, type: 'button', className: `dm-seg-btn${value === o.value ? ' on' : ''}`,
+        disabled: !!disabled, onClick: () => onChange && onChange(o.value),
+      }, o.label)))
+    }
+
+    /**
+     * 0.1.4：语义检索卡（常用开关上方）。四档位 + 按档位显示的字段 + 共用「语义权重」。
+     * 文案要求（作者拍板）：DSH 档要讲清「为什么默认是占位」，模型打分要讲清「有什么用」。
+     * 档位/端点/模型存 settings.json（保存即生效）；语义权重是引擎参数（留痕可回滚、AI 可调）。
+     */
+    function EmbedCard({ data, draft, setRt, setParam, paramVal, busy, embedTest, t, onTest, onReembed }) {
+      const embed = draft.runtime.embed || { backend: 'stub', llmCandidates: 30, llmTrigger: 'weak' }
+      const setEmbed = (fn) => setRt((r) => { fn(r.embed) })
+      const engine = data.embedStatus?.engine || null
+      const hostEmbeddings = data.embedStatus?.hostEmbeddings === true
+      const deps = engine?.deps || {}
+      const engineLine = engine ? [
+        `${t('档位')} ${engine.backend}`,
+        engine.produces_vectors ? `${t('已向量化')} ${engine.vectored}/${engine.active}${engine.dim ? ` · ${engine.dim} ${t('维')}` : ''}` : t('不产生向量'),
+        engine.last_reembed ? `${t('上次重建')} ${String(engine.last_reembed).replace('T', ' ').slice(0, 16)}` : '',
+      ].filter(Boolean).join(' · ') : ''
+      const testBadge = embedTest ? h(Badge, { kind: embedTest.ok ? 'ok' : 'off' },
+        embedTest.ok
+          ? `✓ ${t('测试通过')}${embedTest.dim ? ` · ${embedTest.dim} ${t('维')}` : ''} · ${embedTest.ms}ms`
+          : `✗ ${embedTest.error || t('测试失败')}`) : null
+      // Item.badges 只接受 {kind, text} 纯对象（由 Item 自己渲染成 Badge），不能传元素
+      const depBadge = (ok, label) => ({ kind: ok ? 'ok' : 'off', text: `${label} ${ok ? '✓' : '✗'}` })
+      const semValue = paramVal('rrf_w_sem') || '0'
+      return h(Section, { title: t('语义检索'), sub: '让「换了说法的记忆」也能被想起 · 关闭时与现在完全一致' },
+        h(Item, {
+          name: t('语义来源'), keyName: 'embed.backend', badges: [{ text: `${t('默认')} ${t('关闭')}` }],
+          hint: '决定第 3 路召回信号从哪来。词面（BM25）与价值两路始终保留，这里只是再加一路「语义」信号；它用不用、占多重，由下面的「语义权重」决定，权重为 0 时选任何档位都不改变召回结果。',
+        },
+          h(Seg, {
+            options: [
+              { value: 'stub', label: t('关闭') },
+              { value: 'dsh', label: t('DSH 模型服务') },
+              { value: 'openai', label: t('OpenAI 兼容端点') },
+              { value: 'local', label: t('本地模型') },
+            ],
+            value: embed.backend, disabled: busy,
+            onChange: (v) => setEmbed((e) => { e.backend = v }),
+          })),
+        // ---- 关闭 ----
+        embed.backend === 'stub'
+          ? h('div', { className: 'dm-hint' }, '仅词面检索（BM25 + 价值分），与当前版本行为完全一致。')
+          : null,
+        // ---- DSH 模型服务 ----
+        embed.backend === 'dsh'
+          ? h('div', null,
+            h('div', { className: 'dm-hint warn' },
+              h('b', null, '为什么这一档默认是「占位」：'),
+              'DSH 自己的模型服务（dsh-llm）目前只有对话接口、没有 embedding 接口（已核对安装源码），所以这一档今天拿不到真实向量。插件保留了运行时探测——宿主将来一旦提供 embedding，这档会自动切换为真实向量，不需要改插件。',
+              h('br'),
+              hostEmbeddings
+                ? h(Badge, { kind: 'ok' }, '宿主已提供 embedding：已自动启用真实向量')
+                : h(Badge, { kind: 'off' }, '宿主 embedding 接口：未提供')),
+            h(Item, {
+              name: t('用当前模型给候选记忆打分'), keyName: 'llmScoring',
+              badges: [{ text: t('可选'), kind: 'brand' }],
+              hint: '不打分时这档只是占位。开启后：把词面/价值两路挑出的候选记忆编号列给 DSH 当前对话模型，让它给每条打 0~1 的「与这句话有没有关系」分，作为第 3 路信号参与排序。它解决的是词面检索的盲点——例如「睡不着」与「失眠」字面不沾边，但模型知道相关。代价：触发时每轮多一次模型调用。',
+            },
+              h(Switch, { checked: embed.llmScoring === true, onChange: (v) => setEmbed((e) => { e.llmScoring = v }) })),
+            h(Item, {
+              name: t('打分时机'), keyName: 'llmTrigger',
+              hint: '「词面不足时」= 只有词面命中数少于每轮上限时才调用模型，多数轮次零额外开销；「每轮」= 每轮都打分，召回更稳但更慢、更费。',
+            },
+              h(Seg, {
+                options: [{ value: 'weak', label: t('词面不足时') }, { value: 'always', label: t('每轮') }],
+                value: embed.llmTrigger, disabled: busy,
+                onChange: (v) => setEmbed((e) => { e.llmTrigger = v }),
+              })),
+            h(Item, {
+              name: t('候选条数'), keyName: 'llmCandidates', badges: [{ text: `${t('范围')} 10~100` }],
+              hint: '最多拿多少条候选记忆给模型打分。条数越多越全面，也越慢。',
+            },
+              h('input', {
+                className: 'dm-input', type: 'number', min: 10, max: 100, value: embed.llmCandidates,
+                onChange: (e) => setEmbed((x) => { x.llmCandidates = Number(e.target.value) || 30 }),
+              })),
+            h('div', { className: 'dm-controls' },
+              h('button', { className: 'dm-btn', type: 'button', disabled: busy, onClick: onTest }, `${embedBusyLabel(busy)}${t('测试打分')}`),
+              testBadge),
+            engineLine ? h('div', { className: 'dm-hint' }, `${t('引擎状态')}：${engineLine}`) : null,
+            engine?.error ? h('div', { className: 'dm-hint warn' }, `${t('最近错误')}：${engine.error}`) : null)
+          : null,
+        // ---- OpenAI 兼容端点 ----
+        embed.backend === 'openai'
+          ? h('div', null,
+            h(Item, {
+              name: t('端点地址'), keyName: 'baseUrl', badges: [{ text: 'Ollama / LM Studio / 兼容服务' }],
+              hint: '任何 OpenAI 兼容的 /embeddings 服务。本机 Ollama 填 http://127.0.0.1:11434/v1，LM Studio 填 http://127.0.0.1:1234/v1——CPU 可跑、不出网；也可以填远端服务。',
+            },
+              h('input', {
+                className: 'dm-input dm-mono', type: 'text', placeholder: 'http://127.0.0.1:11434/v1',
+                value: embed.baseUrl || '', onChange: (e) => setEmbed((x) => { x.baseUrl = e.target.value }),
+              })),
+            h(Item, {
+              name: t('接口密钥'), keyName: 'apiKey', hint: '本机服务通常留空。',
+            },
+              h('input', {
+                className: 'dm-input', type: 'password', placeholder: embed.apiKey === '****' ? '****（已设置）' : t('空'),
+                value: embed.apiKey === '****' ? '' : (embed.apiKey || ''),
+                onChange: (e) => setEmbed((x) => { x.apiKey = e.target.value }),
+              })),
+            h(Item, {
+              name: t('embedding 模型'), keyName: 'model', badges: [{ text: '如 bge-m3 / nomic-embed-text' }],
+              hint: '服务里的 embedding 模型名。换模型会让已有向量全部失效并在下次整理时重建。',
+            },
+              h('input', {
+                className: 'dm-input dm-mono', type: 'text', placeholder: 'bge-m3',
+                value: embed.model || '', onChange: (e) => setEmbed((x) => { x.model = e.target.value }),
+              })),
+            h('div', { className: 'dm-controls' },
+              h('button', { className: 'dm-btn', type: 'button', disabled: busy, onClick: onTest }, `${embedBusyLabel(busy)}${t('测试连接')}`),
+              h('button', { className: 'dm-btn', type: 'button', disabled: busy, onClick: onReembed }, `${embedBusyLabel(busy)}${t('重建向量')}`),
+              testBadge),
+            engineLine ? h('div', { className: 'dm-hint' }, `${t('引擎状态')}：${engineLine}`) : null,
+            engine?.error ? h('div', { className: 'dm-hint warn' }, `${t('最近错误')}：${engine.error}`) : null)
+          : null,
+        // ---- 本地模型 ----
+        embed.backend === 'local'
+          ? h('div', null,
+            h(Item, {
+              name: t('本地模型名'), keyName: 'localModel', badges: [depBadge(!!deps.fastembed, 'fastembed'), depBadge(!!deps.numpy, 'numpy'), depBadge(!!deps.onnxruntime, 'onnxruntime')],
+              hint: '进程内 ONNX 模型（CPU 可跑、不出网）。依赖 fastembed：本机 pip 当前无法访问 PyPI，请在命令行手动安装 pip install fastembed，装好后这里的依赖徽标会变绿。首次使用会下载模型文件。',
+            },
+              h('input', {
+                className: 'dm-input dm-mono', type: 'text',
+                value: embed.localModel || 'BAAI/bge-small-zh-v1.5',
+                onChange: (e) => setEmbed((x) => { x.localModel = e.target.value }),
+              })),
+            h('div', { className: 'dm-controls' },
+              h('button', { className: 'dm-btn', type: 'button', disabled: busy, onClick: onTest }, `${embedBusyLabel(busy)}${t('测试连接')}`),
+              h('button', { className: 'dm-btn', type: 'button', disabled: busy, onClick: onReembed }, `${embedBusyLabel(busy)}${t('重建向量')}`),
+              testBadge),
+            engineLine ? h('div', { className: 'dm-hint' }, `${t('引擎状态')}：${engineLine}`) : null,
+            engine?.error ? h('div', { className: 'dm-hint warn' }, `${t('最近错误')}：${engine.error}`) : null)
+          : null,
+        // ---- 共用：语义权重（引擎参数）----
+        h(Item, {
+          name: t('语义权重'), keyName: 'rrf_w_sem',
+          badges: [{ text: `${t('默认')} 0` }, { text: `${t('范围')} 0~1` }, { text: t('AI可自行调整') }],
+          hint: '0 = 不使用语义信号（即使上面选了档位，召回也和现在一样）；0.3~0.5 = 词面为主、语义为辅；大于 0.7 = 更信语义。这是引擎参数：改动留痕、可回滚，AI 可在开关打开时调整。',
+        },
+          h('input', {
+            className: 'dm-range', type: 'range', min: 0, max: 1, step: 0.05, value: semValue,
+            onChange: (e) => setParam('rrf_w_sem', e.target.value),
+          }),
+          h('span', { className: 'dm-mono' }, semValue)))
+    }
+
+    /** 测试/重建按钮进行中时加个前缀，避免重复点击的误感。 */
+    function embedBusyLabel(busy) {
+      return busy ? '… ' : ''
+    }
+
     // ---- 参数中文名 / 说明（按 param key）----
     const P = {
       temp_intent_days: ['临时意图有效期', '临时意图钩子默认有效天数（进阶）'],
@@ -157,6 +327,7 @@ window.__ModuleLoader__.load({
       rrf_w_value: ['价值权重', '价值通道在融合里的权重：更信「记忆本身重要」'],
       bm25_k1: ['词频饱和速度', 'BM25 词频饱和速度（偏专业，默认即可）'],
       bm25_b: ['长度归一', 'BM25 文档长度归一（偏专业，默认即可）'],
+      rrf_w_sem: ['语义权重', '第 3 路召回信号（语义）在融合里的权重；0 = 不使用'],
       modulate_map: ['输出调制映射', '情绪→语气/输出参数的阈值映射（人格类，AI 不可调）'],
       seed: ['人格种子', 'values/interests/voice 人格底座（人格类，AI 不可调）'],
     }
@@ -200,6 +371,9 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('')
       const [toast, setToast] = useState(null)
       const [busy, setBusy] = useState(false)
+      // 0.1.4：语义检索卡的自检 / 重建向量状态（非参数，不进草稿）
+      const [embedBusy, setEmbedBusy] = useState(false)
+      const [embedTest, setEmbedTest] = useState(null)
       const dirtyRef = useRef(false)
       // 0.1.2：undefined 表示「还没见过第一份 describe」。首次加载只记录当前
       // lastAutoDaily.at，不对旧记录弹桌面通知；之后只有出现新 at 才弹。
@@ -438,6 +612,27 @@ window.__ModuleLoader__.load({
         } else showToast(`✗ ${r.message || t('保存失败')}`, 'err')
       }
 
+      /** 0.1.4：语义检索自检——按当前已保存的档位做一次最小调用（未保存的草稿不参与）。 */
+      const testEmbed = async () => {
+        if (embedBusy) return
+        setEmbedBusy(true)
+        const r = await post('mutate', { op: 'test-embed' })
+        setEmbedBusy(false)
+        setEmbedTest(r.ok ? (r.value || { ok: false, error: 'no result' }) : { ok: false, error: r.message || t('保存失败') })
+      }
+      /** 0.1.4：立即重建向量（仅产生向量的档位有意义；其它档位引擎会直接 skipped）。 */
+      const reembedNow = async () => {
+        if (embedBusy) return
+        setEmbedBusy(true)
+        const r = await post('mutate', { op: 'reembed-now' })
+        setEmbedBusy(false)
+        if (r.ok) {
+          const v = r.value || {}
+          showToast(v.skipped ? `ℹ ${v.reason || '当前档位不产生向量'}` : `✓ 已向量化 ${v.embedded ?? 0} 条，剩余 ${v.pending ?? 0} 条${v.failed ? `，失败 ${v.failed}` : ''}`)
+          await load()
+        } else showToast(`✗ ${r.message || t('保存失败')}`, 'err')
+      }
+
       const status = draft.status || {}
 
       return h('div', { className: 'dm-page' },
@@ -460,6 +655,11 @@ window.__ModuleLoader__.load({
             })() }),
             h(StatusChip, { label: t('触发词来源'), value: draft.runtime.keywordFromFile ? 'sleep-keywords.txt（文件优先）' : '插件配置' }),
           )),
+        // ---- 0.1.4 语义检索（常用开关上方）：四档位 + 按档位字段 + 共用语义权重 ----
+        h(EmbedCard, {
+          data, draft, setRt, setParam, paramVal, busy: busy || embedBusy, embedTest, t,
+          onTest: () => void testEmbed(), onReembed: () => void reembedNow(),
+        }),
         // ---- 常用开关 ----
         h(Section, { title: t('常用开关'), sub: t('AI不可调') },
           h(Item, {
@@ -936,6 +1136,11 @@ window.__ModuleLoader__.load({
 .dm-toast{position:fixed;left:50%;bottom:88px;transform:translateX(-50%);background:var(--dsw-alias-bg-overlay);color:#fff;padding:9px 18px;border-radius:10px;font-size:13px;z-index:60;max-width:80vw}
 .dm-toast.err{background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 85%,transparent)}
 .dm-dot{display:none}
+.dm-seg{display:inline-flex;border:1px solid var(--dsw-alias-border-l2);border-radius:9px;overflow:hidden;background:var(--dsw-alias-bg-layer-2);flex-wrap:wrap}
+.dm-seg-btn{border:none;background:transparent;color:var(--dsw-alias-label-secondary);padding:6px 12px;font-size:12.5px;cursor:pointer;white-space:nowrap}
+.dm-seg-btn.on{background:var(--dsw-alias-brand-primary);color:#fff}
+.dm-seg-btn:disabled{opacity:.5;cursor:not-allowed}
+.dm-range{min-width:180px;accent-color:var(--dsw-alias-brand-primary)}
 @media (max-width:640px){.dm-channel{flex-direction:column}.dm-controls{flex-direction:column;align-items:flex-start}}
 `.trim()
     const CSS_ID = 'dsh-memagent-ui-css'

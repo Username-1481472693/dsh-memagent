@@ -57,7 +57,8 @@ async function main() {
     // ---------- 0) 版本口径 ----------
     {
       const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
-      assert.equal(pkg.version, '0.1.3', 'package.json 版本应为 0.1.3')
+      assert.equal(pkg.version, '0.1.4', 'package.json 版本应为 0.1.4（0.1.4：语义检索四档）')
+      assert.ok(pkg.files.includes('memagent/embed.py'), '新增的 memagent/embed.py 必须进 files 白名单')
       assert.ok(!pkg.files.includes('开发者文档.md') && !pkg.files.includes('使用说明.md'),
         '已删除的文档不应还在 files 白名单')
       assert.ok(!fs.existsSync(path.join(root, '开发者文档.md')), '开发者文档应已删除')

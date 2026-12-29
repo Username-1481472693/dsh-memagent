@@ -28,6 +28,8 @@
 回放 / 导入导出：
     replay node <id> [--subtree] | export [--out F] [--hooks --tree --params]
     | import <F> [--mode merge|replace]
+语义检索（0.1.4）：
+    embed status | embed test | reembed [--limit N]
 动机引擎：
     pulse | outbox fetch | goal list [--status S] | goal tree
 内省 / 生长：
@@ -282,6 +284,15 @@ def main(argv=None) -> int:
     im = sp("import")
     im.add_argument("path")
     im.add_argument("--mode", choices=("merge", "replace"), default="merge")
+
+    # ---- 0.1.4：语义检索（档位由环境变量 MEMAGENT_EMBED_* 决定，见 embed.py）----
+    em = sp("embed")
+    em_sub = em.add_subparsers(dest="embed_cmd", required=True)
+    nsp(em_sub, "status")
+    nsp(em_sub, "test")
+
+    re_ = sp("reembed")
+    re_.add_argument("--limit", type=int, default=None)
 
     # ---- 对标补强：确定性事实 / 意图队列 / 牵挂账本 / 信念回灌 ----
     fa = sp("fact")
@@ -575,6 +586,17 @@ def _dispatch(args, dbp) -> int:
             _out(snap)
     elif args.cmd == "import":
         _out(system.import_snapshot(args.path, mode=args.mode, db_path=dbp))
+    elif args.cmd == "embed":
+        db.init_db(dbp)  # 幂等
+        from . import embed as _embed
+        if args.embed_cmd == "status":
+            _out(_embed.status(db_path=dbp))
+        else:
+            _out(_embed.test(db_path=dbp))
+    elif args.cmd == "reembed":
+        db.init_db(dbp)  # 幂等
+        from . import embed as _embed
+        _out(_embed.reembed(db_path=dbp, limit=args.limit))
     elif args.cmd == "fact":
         if args.fact_cmd == "list":
             _out(system.list_facts(db_path=dbp))

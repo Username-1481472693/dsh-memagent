@@ -112,7 +112,7 @@ export const AI_PARAM_KEYS = new Set([
   'pulse_recent_turn_gate_minutes', 'pulse_dedup_days', 'intent_daily_cap',
   'inject_char_budget', 'intent_inject_count', 'cluster_radius', 'match_threshold',
   'recall_limit_max', 'recall_turn_slots', 'rrf_k', 'rrf_w_lex', 'rrf_w_value',
-  'bm25_k1', 'bm25_b',
+  'bm25_k1', 'bm25_b', 'rrf_w_sem',
   // B 组
   'temp_intent_days', 'sleep_decay_factor', 'cooldown_minutes', 'drive_abandon_days',
   'goal_dormant_days', 'goal_dormant_drive', 'belief_daily_cap', 'intent_keep_days',
@@ -123,6 +123,11 @@ export const AI_OP_KEYS = new Set(['pulseEveryMs', 'sleepWords'])
 
 /** 触发器类运行时键（aiAdjust 里额外允许的键，默认关）。 */
 export const AI_RUNTIME_KEYS = new Set(['idle', 'schedule'])
+
+/** 0.1.4：语义检索四档位（settings.json → 子进程环境变量 MEMAGENT_EMBED_BACKEND）。 */
+export const EMBED_BACKENDS = ['stub', 'dsh', 'openai', 'local']
+/** 0.1.4：本地模型档默认模型（CPU 可跑的中文小模型）。 */
+export const DEFAULT_LOCAL_MODEL = 'BAAI/bge-small-zh-v1.5'
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
@@ -227,6 +232,67 @@ export function validateSaveLocations(input) {
     return { ok: false, code: 'no-enabled-location', message: '至少需要一个启用的保存位置' }
   }
   return { ok: true, locs }
+}
+
+/** 0.1.4：语义检索设置 → 子进程环境变量（只注入有值的字段；stub 也显式注入，覆盖旧环境）。 */
+export function embedEnvOf(embed) {
+  const e = (embed && typeof embed === 'object') ? embed : {}
+  const env = { MEMAGENT_EMBED_BACKEND: EMBED_BACKENDS.includes(e.backend) ? e.backend : 'stub' }
+  if (typeof e.baseUrl === 'string' && e.baseUrl.trim() !== '') env.MEMAGENT_EMBED_BASE_URL = e.baseUrl.trim()
+  if (typeof e.apiKey === 'string' && e.apiKey !== '' && e.apiKey !== '****') env.MEMAGENT_EMBED_API_KEY = e.apiKey
+  if (typeof e.model === 'string' && e.model.trim() !== '') env.MEMAGENT_EMBED_MODEL = e.model.trim()
+  if (typeof e.localModel === 'string' && e.localModel.trim() !== '') env.MEMAGENT_EMBED_LOCAL_MODEL = e.localModel.trim()
+  env.MEMAGENT_EMBED_LLM_TRIGGER = e.llmTrigger === 'always' ? 'always' : 'weak'
+  const candidates = Number(e.llmCandidates)
+  env.MEMAGENT_EMBED_LLM_CANDIDATES = String(Number.isInteger(candidates) && candidates >= 10 && candidates <= 100 ? candidates : 30)
+  if (e.llmScoring === true) env.MEMAGENT_EMBED_LLM_SCORE = '1'
+  return env
+}
+
+/**
+ * 0.1.4：语义检索设置的严格校验（设置桥 set-runtime 用；与 normalizeRuntimeSettings 的宽松归一化同口径）。
+ * - backend 必须是四档之一；
+ * - openai 档必须有 http(s):// 地址与模型名；
+ * - 密钥提交 '****'（掩码原样）时沿用当前值，不覆盖；
+ * - 模型打分候选条数 10~100。
+ */
+export function validateEmbedSettings(input, current) {
+  const c = (current && typeof current === 'object') ? current : {}
+  const e = (input && typeof input === 'object') ? input : {}
+  const backendId = EMBED_BACKENDS.includes(e.backend) ? e.backend : 'stub'
+  const baseUrl = typeof e.baseUrl === 'string' ? e.baseUrl.trim() : ''
+  const model = typeof e.model === 'string' ? e.model.trim() : ''
+  const localModel = (typeof e.localModel === 'string' && e.localModel.trim() !== '')
+    ? e.localModel.trim()
+    : DEFAULT_LOCAL_MODEL
+  const apiKey = (typeof e.apiKey === 'string' && e.apiKey !== '' && e.apiKey !== '****')
+    ? e.apiKey
+    : (typeof c.apiKey === 'string' ? c.apiKey : '')
+  if (backendId === 'openai') {
+    if (!/^https?:\/\/\S+$/iu.test(baseUrl)) {
+      return { ok: false, code: 'bad-embed-url', message: 'OpenAI 兼容端点需要以 http:// 或 https:// 开头的地址（例如 http://127.0.0.1:11434/v1）' }
+    }
+    if (model === '') {
+      return { ok: false, code: 'bad-embed-model', message: 'OpenAI 兼容端点需要填写 embedding 模型名（例如 bge-m3）' }
+    }
+  }
+  const candidates = Number(e.llmCandidates)
+  if (!Number.isInteger(candidates) || candidates < 10 || candidates > 100) {
+    return { ok: false, code: 'bad-embed-candidates', message: '模型打分的候选条数必须是 10~100 的整数' }
+  }
+  return {
+    ok: true,
+    embed: {
+      backend: backendId,
+      baseUrl,
+      apiKey,
+      model,
+      localModel,
+      llmScoring: e.llmScoring === true,
+      llmTrigger: e.llmTrigger === 'always' ? 'always' : 'weak',
+      llmCandidates: candidates,
+    },
+  }
 }
 
 /** 解析 meta.last_daily / lastAutoDaily.at 这类「本地裸时间」为 ms；非法返回 null。 */
@@ -377,7 +443,22 @@ export function normalizeRuntimeSettings(raw, fallbackDir, fallbackKeep) {
     const target = key.slice('schedule.'.length)
     if (/^\d+$/.test(target) || !triggers.scheduled.tasks.some((t) => t.id === target)) delete locks[key]
   }
-  return { saveLocations, archiveKeep: keep, triggers, notices, aiAdjust, locks }
+  // 0.1.4：语义检索设置（档位 / 端点 / 模型 / 模型打分开关）。存 settings.json，每次 spawn 时
+  // 由 embedEnvOf 注入环境变量 → 改档位立即生效、无需重载插件。读侧宽松归一化，写侧严格校验。
+  const rawEmbed = (s.embed && typeof s.embed === 'object') ? s.embed : {}
+  const embed = {
+    backend: EMBED_BACKENDS.includes(rawEmbed.backend) ? rawEmbed.backend : 'stub',
+    baseUrl: typeof rawEmbed.baseUrl === 'string' ? rawEmbed.baseUrl.trim() : '',
+    apiKey: typeof rawEmbed.apiKey === 'string' ? rawEmbed.apiKey : '',
+    model: typeof rawEmbed.model === 'string' ? rawEmbed.model.trim() : '',
+    localModel: (typeof rawEmbed.localModel === 'string' && rawEmbed.localModel.trim() !== '')
+      ? rawEmbed.localModel.trim()
+      : DEFAULT_LOCAL_MODEL,
+    llmScoring: rawEmbed.llmScoring === true,
+    llmTrigger: rawEmbed.llmTrigger === 'always' ? 'always' : 'weak',
+    llmCandidates: numInt(rawEmbed.llmCandidates, 30, 10, 100),
+  }
+  return { saveLocations, archiveKeep: keep, triggers, notices, aiAdjust, locks, embed }
 }
 
 /** 睡觉触发词表：用户说出其中任一词，本轮结束后跑一次 daily。 */
@@ -697,6 +778,8 @@ export async function apply(ctx, rawConfig) {
 
   // ---- 0.1.2 运行时设置（插件页 UI 与 AI 开关/锁/触发器的落盘处）----
   const settingsFile = path.join(dataRoot, SETTINGS_FILE)
+  /** 0.1.4：settings.json 写入后的进程内监听（目前只有一件事：重算子进程环境变量）。 */
+  const settingsListeners = []
   const readRuntimeSettings = () => {
     try {
       const data = JSON.parse(fs.readFileSync(settingsFile, 'utf8'))
@@ -710,6 +793,9 @@ export async function apply(ctx, rawConfig) {
     const tmp = `${settingsFile}.tmp`
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
     fs.renameSync(tmp, settingsFile)
+    for (const fn of settingsListeners) {
+      try { fn() } catch { /* 监听器异常不影响写入本身 */ }
+    }
   }
   // 0.1.2：settings.json 的乐观并发版本号。每次写入自增；插件页保存时带上
   // 它加载时的 baseRev，若期间 AI 的 fish schedule / storage_update 改过文件，
@@ -782,18 +868,33 @@ export async function apply(ctx, rawConfig) {
       log(ctx, 'warn', `模型环回桥启动失败，memagent 将退回离线桩: ${String(error)}`)
     }
   }
-  baseEnv = {
-    ...(bridge === undefined ? {} : {
-      MEMAGENT_LLM_BACKEND: 'openai',
-      MEMAGENT_LLM_BASE_URL: bridge.baseURL,
-      MEMAGENT_LLM_API_KEY: bridge.apiKey,
-      MEMAGENT_LLM_MODEL: 'dsh-current',
-      MEMAGENT_LLM_CHEAP_MODEL: 'dsh-current',
-      MEMAGENT_LLM_STRONG_MODEL: 'dsh-current',
-      MEMAGENT_LLM_TIMEOUT: '120',
-    }),
-    ...rt.env,
+  const bridgeEnv = (bridge === undefined ? {} : {
+    MEMAGENT_LLM_BACKEND: 'openai',
+    MEMAGENT_LLM_BASE_URL: bridge.baseURL,
+    MEMAGENT_LLM_API_KEY: bridge.apiKey,
+    MEMAGENT_LLM_MODEL: 'dsh-current',
+    MEMAGENT_LLM_CHEAP_MODEL: 'dsh-current',
+    MEMAGENT_LLM_STRONG_MODEL: 'dsh-current',
+    MEMAGENT_LLM_TIMEOUT: '120',
+    // 0.1.4：桥探测到宿主 llm 有 embedding 能力时，dsh 档自动走真实向量（目前宿主未提供）
+    ...(bridge.hostEmbeddings ? { MEMAGENT_EMBED_HOST_EMBEDDINGS: '1' } : {}),
+    // 0.1.4：dsh 档的向量/打分请求都经桥，端点与密钥在这里一并注入
+    MEMAGENT_EMBED_DSH_BASE_URL: bridge.baseURL,
+    MEMAGENT_EMBED_DSH_API_KEY: bridge.apiKey,
+  })
+  /** 0.1.4：子进程环境 = 桥 + 显式模型端点 + 语义检索设置；settings.json 写入后重算，立即生效。 */
+  const refreshBaseEnv = () => {
+    const embedEnv = embedEnvOf(effectiveRuntime().embed)
+    // dsh 档：向量端点指向环回桥（宿主将来提供 embedding 时即可用），密钥同理
+    if (embedEnv.MEMAGENT_EMBED_BACKEND === 'dsh' && bridge !== undefined) {
+      embedEnv.MEMAGENT_EMBED_BASE_URL = bridgeEnv.MEMAGENT_EMBED_DSH_BASE_URL
+      embedEnv.MEMAGENT_EMBED_API_KEY = bridgeEnv.MEMAGENT_EMBED_DSH_API_KEY
+      embedEnv.MEMAGENT_EMBED_MODEL = 'dsh-current'
+    }
+    baseEnv = { ...bridgeEnv, ...rt.env, ...embedEnv }
   }
+  refreshBaseEnv()
+  settingsListeners.push(refreshBaseEnv)
   const envFor = (agent) => ({ ...baseEnv, ...routeEnv(agent) })
   /**
    * 0.1.2：pulse 的「刚聊过不打扰」门控读 turns 表最后一条时间戳，而 write 在
@@ -1887,10 +1988,10 @@ export async function apply(ctx, rawConfig) {
     // 0.1.2：整理触发器状态也在变（daily 写 meta.last_daily / pending_notice），
     // 状态读取失败时回退到上次缓存，避免整页 describe 失败。
     const safeStatus = st || statusCache || null
-    const rt0 = effectiveRuntime()
-    const raw = readRuntimeSettings()
-    const t = rt0.triggers
-    return {
+      const rt0 = effectiveRuntime()
+      const raw = readRuntimeSettings()
+      const t = rt0.triggers
+      return {
       version: PKG_VERSION,
       triggersOn: [t.keyword.enabled, t.idle.enabled, t.scheduled.enabled].filter(Boolean).length,
       runtime: {
@@ -1904,6 +2005,8 @@ export async function apply(ctx, rawConfig) {
         aiParamKeys: [...AI_PARAM_KEYS],
         aiRuntimeKeys: [...AI_RUNTIME_KEYS],
         locks: rt0.locks,
+        // 0.1.4：语义检索设置（密钥掩码；保存时 '****' 原样跳过，与 llmApiKey 同口径）
+        embed: { ...rt0.embed, apiKey: rt0.embed.apiKey ? '****' : '' },
         pulseEveryMs,
         pulseSavedMs: config.pulseEveryMs,
         lastAutoDaily: raw.lastAutoDaily ?? null,
@@ -1916,6 +2019,11 @@ export async function apply(ctx, rawConfig) {
         defaultSleepKeywords: splitWords(config.sleepKeywords),
         // 0.1.2：上次整理时间（本地裸时间）——供触发器/状态判断与 UI 显示
         lastDailyAt,
+      },
+      // 0.1.4：语义检索只读状态（引擎侧上报：档位/模型/维度/已向量化/依赖）+ 桥的宿主能力探测
+      embedStatus: {
+        hostEmbeddings: bridge?.hostEmbeddings === true,
+        engine: (safeStatus && safeStatus.embed) ? safeStatus.embed : null,
       },
       config: {
         turnEnabled: config.turnEnabled,
@@ -1992,10 +2100,10 @@ export async function apply(ctx, rawConfig) {
       const cur = effectiveRuntime()
       const pick = (x) => JSON.stringify({
         saveLocations: x.saveLocations, archiveKeep: x.archiveKeep, triggers: x.triggers,
-        notices: x.notices, aiAdjust: x.aiAdjust, locks: x.locks,
+        notices: x.notices, aiAdjust: x.aiAdjust, locks: x.locks, embed: x.embed,
       })
       const wanted = { ...cur }
-      for (const k of ['saveLocations', 'archiveKeep', 'triggers', 'notices', 'aiAdjust', 'locks']) {
+      for (const k of ['saveLocations', 'archiveKeep', 'triggers', 'notices', 'aiAdjust', 'locks', 'embed']) {
         if (value[k] !== undefined) wanted[k] = value[k]
       }
       return pick(wanted) === pick(cur)
@@ -2087,6 +2195,12 @@ export async function apply(ctx, rawConfig) {
       // 任务列表变了但没提交 locks：同样清掉孤儿锁
       raw.locks = pruneScheduleLocks(raw.locks || {}, raw.triggers.scheduled.tasks)
     }
+    if (value.embed !== undefined) {
+      // 0.1.4：语义检索设置——写侧严格校验（档位 / openai 地址与模型 / 候选条数），密钥掩码沿用原值
+      const v = validateEmbedSettings(value.embed, effectiveRuntime().embed)
+      if (!v.ok) return { ok: false, code: v.code, message: v.message }
+      raw.embed = v.embed
+    }
     bumpSettingsRev(raw)
     writeRuntimeSettings(raw)
     statusCache = null
@@ -2175,6 +2289,29 @@ export async function apply(ctx, rawConfig) {
     if (!r.ok) return r
     return { ok: true, value: { words: r.words, file: r.file, note: '已写入 sleep-keywords.txt，立即生效' } }
   }
+  /** 0.1.4：语义检索自检（各档做一次最小调用）；CLI 跑通即 ok，结果里 ok=false 由 UI 显示原因。 */
+  const bridgeTestEmbed = async () => {
+    if (!rt.python) return { ok: false, code: 'no-python', message: '未找到 Python 解释器' }
+    const r = await runCli(config, ['embed', 'test'], {
+      timeoutMs: adminTimeout, cwd: rt.cwd, env: baseEnv, python: rt.python,
+    })
+    if (!r.ok || !r.data || typeof r.data !== 'object') {
+      return { ok: false, code: 'embed-test-failed', message: String((r && r.error) || 'unknown error') }
+    }
+    return { ok: true, value: r.data }
+  }
+  /** 0.1.4：立即重建向量（有向量档位）：对内容变更/未向量化的 active 节点批量补向量。 */
+  const bridgeReembedNow = async () => {
+    if (!rt.python) return { ok: false, code: 'no-python', message: '未找到 Python 解释器' }
+    const r = await runCli(config, ['reembed'], {
+      timeoutMs: DAILY_TIMEOUT_MS, cwd: rt.cwd, env: baseEnv, python: rt.python,
+    })
+    statusCache = null
+    if (!r.ok || !r.data || typeof r.data !== 'object') {
+      return { ok: false, code: 'reembed-failed', message: String((r && r.error) || 'unknown error') }
+    }
+    return { ok: true, value: r.data }
+  }
   const bridgeMutate = async (body) => {
     switch (body?.op) {
       case 'set-runtime': return bridgeSetRuntime(body.value, body.baseRev)
@@ -2182,6 +2319,8 @@ export async function apply(ctx, rawConfig) {
       case 'set-param': return bridgeSetParam(body.key, body.value)
       case 'sync-now': return bridgeSyncNow()
       case 'set-keywords': return bridgeSetKeywords(body.value?.words)
+      case 'test-embed': return bridgeTestEmbed()
+      case 'reembed-now': return bridgeReembedNow()
       default: return { ok: false, code: 'unknown-op', message: `unknown mutate op: ${String(body?.op)}` }
     }
   }

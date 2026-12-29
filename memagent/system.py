@@ -64,6 +64,9 @@ PARAM_SPECS = {
     "rrf_w_value": {"default": "0.5", "desc": "价值通道权重（0~1）"},
     "bm25_k1": {"default": "1.2", "desc": "BM25 词频饱和速度"},
     "bm25_b": {"default": "0.75", "desc": "BM25 文档长度归一（0~1）"},
+    # ---- 0.1.4：语义检索第 3 通道权重（档位/端点/模型属于模型端点配置，存 settings.json，
+    #      不进参数表；这里只放排序权重，AI 可调、留痕可回滚）----
+    "rrf_w_sem": {"default": "0", "desc": "语义通道权重（0~1；0 = 不使用语义信号）"},
 }
 
 VALID_SOURCES = ("manual", "ai")
@@ -78,7 +81,7 @@ _NUMERIC_PARAM_KEYS = ("temp_intent_days", "match_threshold", "cluster_radius",
                        "pulse_recent_turn_gate_minutes", "pulse_dedup_days",
                        "backup_keep_days", "goal_dormant_days", "goal_dormant_drive",
                        "belief_daily_cap", "recall_limit_max", "rrf_k",
-                       "rrf_w_lex", "rrf_w_value", "bm25_k1", "bm25_b")
+                        "rrf_w_lex", "rrf_w_value", "bm25_k1", "bm25_b", "rrf_w_sem")
 _TIME_PARAM_KEYS = ("pulse_quiet_start", "pulse_quiet_end")
 # 数值键的合法范围（闭区间）——防止 AI 把冷却调成负数等绕过安全阀
 _NUMERIC_RANGES = {
@@ -106,6 +109,7 @@ _NUMERIC_RANGES = {
     "rrf_w_value": (0.0, 1.0),
     "bm25_k1": (0.0, 5.0),
     "bm25_b": (0.0, 1.0),
+    "rrf_w_sem": (0.0, 1.0),
 }
 
 
@@ -340,6 +344,12 @@ def status_report(db_path=DEFAULT_DB) -> dict:
             last_turn = None
     finally:
         conn.close()
+    # 0.1.4：语义检索后端状态（只读；缺依赖/未配置都归一化为状态字段，不抛错）
+    try:
+        from . import embed as _embed
+        embed_info = _embed.status(db_path=db_path)
+    except Exception as e:  # noqa: BLE001 —— 状态读取失败不能拖垮 status 命令
+        embed_info = {"backend": "stub", "error": f"{type(e).__name__}: {e}"}
     return {
         "schema_version": int(meta.get("schema_version", 0) or 0),
         "index_tf_pending": int(meta.get("index_tf_pending", 0) or 0),
@@ -351,6 +361,7 @@ def status_report(db_path=DEFAULT_DB) -> dict:
         "unconsumed_today": unconsumed_today,
         "last_turn_at": last_turn["timestamp"] if last_turn else None,
         "db_path": str(db_path),
+        "embed": embed_info,
     }
 
 

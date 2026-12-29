@@ -9,6 +9,9 @@
 - reflections / growth_metrics：阶段七内省意识流 / 每日生长指标。
 - nodes.type 扩展 self/interest（阶段六，旧库表重建迁移）。
 - meta：schema 版本。
+- 0.1.4（v11）：nodes 加 embedding_model / embedding_dim（语义检索向量元数据）与
+  value_base（价值通道预计算基础分，先占位）；hook_trigger_log 加 created_at 索引
+  （日志保洁按天删）；auto_vacuum=INCREMENTAL 并做一次 VACUUM 生效（删行能回收空间）。
 
 幂等 init_db：新库走最新 schema；旧库自动补列迁移。
 """
@@ -19,7 +22,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 DEFAULT_DB: Path = Path(__file__).resolve().parent / "mem.db"
 
@@ -45,6 +48,9 @@ CREATE TABLE IF NOT EXISTS nodes (
     protect_level   INTEGER NOT NULL DEFAULT 3 CHECK (protect_level BETWEEN 0 AND 3),
     content         TEXT NOT NULL,
     embedding       TEXT,                -- 预留：向量表示，阶段一为 NULL
+    embedding_model TEXT,                -- 0.1.4：向量对应的档位:模型名，换模型即失效
+    embedding_dim   INTEGER,             -- 0.1.4：向量维度
+    value_base      REAL NOT NULL DEFAULT 0,  -- 0.1.4：价值通道预计算基础分（占位，消费方随后接入）
     created_at      TEXT NOT NULL,
     last_access     TEXT,
     access_count    INTEGER NOT NULL DEFAULT 0,
@@ -127,6 +133,7 @@ CREATE TABLE IF NOT EXISTS hook_trigger_log (
 
 CREATE INDEX IF NOT EXISTS idx_htl_hook ON hook_trigger_log(hook_id);
 CREATE INDEX IF NOT EXISTS idx_htl_outcome ON hook_trigger_log(outcome);
+CREATE INDEX IF NOT EXISTS idx_htl_created ON hook_trigger_log(created_at);
 
 -- 情绪/注意力（阶段三）：affect_state 追加历史，最新行=当前状态。
 CREATE TABLE IF NOT EXISTS affect_state (
@@ -413,6 +420,29 @@ def _migrate_nodes(conn: sqlite3.Connection) -> None:
             "pending_reconstruct INTEGER NOT NULL DEFAULT 0")
 
 
+def _migrate_nodes_v11(conn: sqlite3.Connection) -> None:
+    """0.1.4：nodes 加向量元数据列与价值基础分列（加列迁移，数据无损）。"""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(nodes)")}
+    for name, ddl in (("embedding_model", "TEXT"),
+                      ("embedding_dim", "INTEGER"),
+                      ("value_base", "REAL NOT NULL DEFAULT 0")):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE nodes ADD COLUMN {name} {ddl}")
+
+
+def _migrate_autovacuum_v11(conn: sqlite3.Connection) -> None:
+    """0.1.4：日志保洁会大量删行，SQLite 默认不把空间还给文件；切到
+    incremental vacuum 并 VACUUM 一次生效。必须在事务外调用；只读介质/
+    被其他进程占用等失败一律跳过（不影响功能，只是空间不回收）。"""
+    try:
+        if conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
+            return
+        conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        conn.execute("VACUUM")
+    except sqlite3.Error:
+        pass
+
+
 def _migrate_turns(conn: sqlite3.Connection) -> None:
     """对标补强：turns.is_fictional（角色扮演/虚构回合不进记忆，adoptedLifeTurn 本地化）。"""
     cols = {row[1] for row in conn.execute("PRAGMA table_info(turns)")}
@@ -456,6 +486,9 @@ CREATE TABLE nodes (
     protect_level   INTEGER NOT NULL DEFAULT 3 CHECK (protect_level BETWEEN 0 AND 3),
     content         TEXT NOT NULL,
     embedding       TEXT,
+    embedding_model TEXT,
+    embedding_dim   INTEGER,
+    value_base      REAL NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL,
     last_access     TEXT,
     access_count    INTEGER NOT NULL DEFAULT 0,
@@ -474,7 +507,8 @@ CREATE TABLE nodes (
 _NODE_COPY_COLS = ("id", "type", "protect_level", "content", "embedding", "created_at",
                    "last_access", "access_count", "importance", "emotion_arousal",
                    "confidence", "decay_lambda", "retention", "status", "version_chain",
-                   "expires_at", "pending_reconstruct")
+                   "expires_at", "pending_reconstruct", "embedding_model",
+                   "embedding_dim", "value_base")
 
 
 # 方案二目标树：goals.status 扩展 dormant + 新增 parent_id（表重建迁移 v9）
@@ -671,6 +705,7 @@ def _ensure_schema(conn) -> None:
         _migrate_outbox(conn)
         _migrate_care(conn)
         _migrate_node_index_v10(conn)
+        _migrate_nodes_v11(conn)
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
             (str(SCHEMA_VERSION),),
@@ -682,6 +717,7 @@ def _ensure_schema(conn) -> None:
     # 表重建迁移必须在事务外（PRAGMA foreign_keys 只能在事务外生效）
     _migrate_nodes_v7(conn)
     _migrate_goals_v9(conn)
+    _migrate_autovacuum_v11(conn)
 
 
 def _apply_schema(conn: sqlite3.Connection) -> None:
