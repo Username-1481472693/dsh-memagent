@@ -25,6 +25,8 @@ import math
 import os
 import sqlite3
 import struct
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -39,6 +41,7 @@ __all__ = [
     "embed_texts", "semantic_scores", "cosine_top_k", "reembed", "status", "test",
     "encode_vector", "decode_vector", "set_embed_backend", "set_semantic_scorer",
     "reset_injections",
+    "install_local",
 ]
 
 BACKENDS = ("stub", "dsh", "openai", "local")
@@ -425,6 +428,15 @@ def _deps() -> dict:
     return out
 
 
+def _has_module(name: str) -> bool:
+    """依赖是否可导入（find_spec 不真正加载模块，快且不触发副作用）。"""
+    import importlib.util
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def status(db_path=DEFAULT_DB) -> dict:
     """只读状态（插件页「语义检索」卡与 status 命令用）。库未初始化时计数归零。"""
     b = backend()
@@ -490,3 +502,51 @@ def test(db_path=DEFAULT_DB) -> dict:
         return {"ok": True, "backend": b, "mode": "llm_scoring", "ms": ms,
                 "scores": {str(k): v for k, v in scores.items()}}
     return {"ok": False, "backend": "stub", "ms": 0, "error": "语义检索已关闭"}
+
+
+# ----------------------------------------------------------------- 一键配置本地模型
+def install_local(dep: str = "fastembed") -> dict:
+    """一键配置「本地模型」档的第一步：确保依赖可导入（缺则 pip 安装）。
+
+    插件页的「一键配置」按钮会先调这里，成功后把档位切到 local 并跑一次 embed test
+    （首次 test 会触发模型下载）。失败不抛异常：返回 {ok:false, steps, error}，
+    由 UI 展示每一步与替代路线（改用「扫描本机」连接 Ollama 等本地服务）。
+    pip 先按当前环境默认源安装，失败再换清华镜像重试一次（国内网络常见需要）。
+    """
+    steps: list[dict] = []
+    if _has_module(dep):
+        steps.append({"name": "依赖检查", "ok": True, "detail": f"{dep} 已安装"})
+        return {"ok": True, "steps": steps, "deps": _deps()}
+    steps.append({"name": "依赖检查", "ok": True, "detail": f"{dep} 未安装，开始安装（可能需要几分钟）"})
+    attempts = [
+        ("默认源", []),
+        ("清华镜像", ["-i", "https://pypi.tuna.tsinghua.edu.cn/simple",
+                      "--trusted-host", "pypi.tuna.tsinghua.edu.cn"]),
+    ]
+    last_err = ""
+    for label, extra in attempts:
+        cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+               "--no-input", *extra, dep]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=240)
+        except subprocess.TimeoutExpired:
+            last_err = "pip 安装超时（240s）"
+            steps.append({"name": f"pip install（{label}）", "ok": False, "detail": last_err})
+            continue
+        except OSError as e:
+            last_err = f"无法启动 pip: {e}"
+            steps.append({"name": f"pip install（{label}）", "ok": False, "detail": last_err})
+            continue
+        tail = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()[-500:]
+        if r.returncode == 0:
+            steps.append({"name": f"pip install（{label}）", "ok": True, "detail": tail[-160:]})
+            break
+        last_err = tail[-300:] or f"pip 退出码 {r.returncode}"
+        steps.append({"name": f"pip install（{label}）", "ok": False, "detail": last_err})
+    ok = _has_module(dep)
+    deps = _deps()
+    if ok:
+        steps.append({"name": "依赖检查", "ok": True, "detail": f"{dep} 可导入"})
+    return {"ok": ok, "steps": steps, "deps": deps,
+            "error": "" if ok else (last_err or f"安装后仍无法导入 {dep}")}

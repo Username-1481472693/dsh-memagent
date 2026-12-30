@@ -145,6 +145,8 @@ export const BRIDGE_TIMEOUT_MS = 135000
 export const TURN_TIMEOUT_MS = 150000
 export const PULSE_TIMEOUT_MS = 150000
 export const DAILY_TIMEOUT_MS = 600000
+/** 0.1.4：一键配置本地模型（pip 安装 + 首次下载模型）最长等待。 */
+export const EMBED_INSTALL_TIMEOUT_MS = 300000
 
 /** 本地时间戳（无时区，YYYY-MM-DDTHH:MM:SS）——与 Python 的 datetime.now().isoformat()
  *  口径一致。**不要用 toISOString()**：那是 UTC，凌晨会被 slice 成「前一天」。 */
@@ -293,6 +295,68 @@ export function validateEmbedSettings(input, current) {
       llmCandidates: candidates,
     },
   }
+}
+
+/** 0.1.4：常见「本机部署的大模型 / 小模型」服务的 OpenAI 兼容端点探测表（只探 127.0.0.1）。 */
+export const LOCAL_SERVER_PROBES = [
+  { kind: 'ollama', modelsPath: '/api/tags', openaiBase: 'http://127.0.0.1:11434/v1' },
+  { kind: 'lm-studio', modelsPath: '/v1/models', openaiBase: 'http://127.0.0.1:1234/v1' },
+  { kind: 'llama.cpp', modelsPath: '/v1/models', openaiBase: 'http://127.0.0.1:8080/v1' },
+  { kind: 'vllm', modelsPath: '/v1/models', openaiBase: 'http://127.0.0.1:8000/v1' },
+  { kind: 'text-generation-webui', modelsPath: '/v1/models', openaiBase: 'http://127.0.0.1:5000/v1' },
+  { kind: 'koboldcpp', modelsPath: '/v1/models', openaiBase: 'http://127.0.0.1:5001/v1' },
+  { kind: 'jan', modelsPath: '/v1/models', openaiBase: 'http://127.0.0.1:1337/v1' },
+  { kind: 'gpt4all', modelsPath: '/v1/models', openaiBase: 'http://127.0.0.1:4891/v1' },
+]
+/** 模型名像 embedding 模型的启发式（用于扫描结果里给「用这个」按钮排前/标出）。 */
+const EMBED_MODEL_RE = /embed|bge|(?:^|[^a-z0-9])m3(?:$|[^a-z0-9])|nomic|minilm|(?:^|[^a-z0-9])e5(?:$|[^a-z0-9])|gte|jina|snowflake|arctic|bce|text2vec|m3e|conan|stella/iu
+export function looksLikeEmbeddingModel(id) {
+  return EMBED_MODEL_RE.test(String(id || ''))
+}
+
+/** 从 Ollama /api/tags 或 OpenAI 兼容 /v1/models 的响应里抽模型 id。 */
+function modelIdsOf(json) {
+  const out = []
+  const push = (v) => { if (typeof v === 'string' && v.trim() !== '' && !out.includes(v.trim())) out.push(v.trim()) }
+  if (json && Array.isArray(json.models)) {
+    for (const m of json.models) push(typeof m === 'string' ? m : (m?.model ?? m?.name ?? m?.id))
+  }
+  if (json && Array.isArray(json.data)) {
+    for (const m of json.data) push(typeof m === 'string' ? m : (m?.id ?? m?.name))
+  }
+  return out
+}
+
+/**
+ * 0.1.4：扫描本机已部署的模型服务（Ollama / LM Studio / llama.cpp / vLLM / …）。
+ * 只读探测、超时很短（默认 800ms/个，全部并行）；extraUrls 里可传用户当前填的地址。
+ * 返回 [{kind, url(OpenAI 兼容 base), models:[{id, embeddingLike}]}]。fetchImpl 可注入便于测试。
+ */
+export async function scanLocalServers({ extraUrls = [], timeoutMs = 800, fetchImpl = fetch, probes = LOCAL_SERVER_PROBES } = {}) {
+  const targets = probes.map((p) => ({ ...p }))
+  for (const raw of extraUrls) {
+    if (typeof raw !== 'string' || raw.trim() === '') continue
+    let origin = ''
+    try { origin = new URL(raw.trim()).origin } catch { continue }
+    if (!origin || origin === 'null') continue
+    if (targets.some((t) => t.openaiBase === `${origin}/v1`)) continue
+    targets.push({ kind: 'custom', modelsPath: '/v1/models', openaiBase: `${origin}/v1` })
+  }
+  const probe = async (t) => {
+    const root = t.openaiBase.replace(/\/v1$/u, '')
+    try {
+      const r = await fetchImpl(root + t.modelsPath, { signal: AbortSignal.timeout(timeoutMs) })
+      if (!r.ok) return null
+      const ids = modelIdsOf(await r.json())
+      if (ids.length === 0) return null
+      return {
+        kind: t.kind, url: t.openaiBase,
+        models: ids.map((id) => ({ id, embeddingLike: looksLikeEmbeddingModel(id) })),
+      }
+    } catch { return null }
+  }
+  const results = await Promise.all(targets.map(probe))
+  return results.filter(Boolean)
 }
 
 /** 解析 meta.last_daily / lastAutoDaily.at 这类「本地裸时间」为 ms；非法返回 null。 */
@@ -2312,6 +2376,45 @@ export async function apply(ctx, rawConfig) {
     }
     return { ok: true, value: r.data }
   }
+  /**
+   * 0.1.4：一键配置「本地模型」档——① 确保 fastembed 可导入（缺则 pip 安装，失败自动换镜像重试）
+   * ② 成功则把档位切到 local 并保存（立即生效）③ 跑一次自检（首次会下载模型文件）。
+   * 每一步都回传给 UI 展示；pip 网络不通等失败不会抛错，而是返回 value.ok=false + steps。
+   */
+  const bridgeEmbedInstallLocal = async () => {
+    if (!rt.python) return { ok: false, code: 'no-python', message: '未找到 Python 解释器' }
+    const r = await runCli(config, ['embed', 'install'], {
+      timeoutMs: EMBED_INSTALL_TIMEOUT_MS, cwd: rt.cwd, env: baseEnv, python: rt.python,
+    })
+    statusCache = null
+    if (!r.ok || !r.data || typeof r.data !== 'object') {
+      return { ok: false, code: 'embed-install-failed', message: String((r && r.error) || 'unknown error') }
+    }
+    const data = r.data
+    if (!data.ok) return { ok: true, value: { ...data, enabled: false } }
+    const raw = readRuntimeSettings()
+    const cur = effectiveRuntime().embed
+    const v = validateEmbedSettings({ ...cur, backend: 'local' }, cur)
+    if (v.ok) {
+      raw.embed = v.embed
+      bumpSettingsRev(raw)
+      writeRuntimeSettings(raw)
+      statusCache = null
+    }
+    const t = await runCli(config, ['embed', 'test'], {
+      timeoutMs: EMBED_INSTALL_TIMEOUT_MS, cwd: rt.cwd, env: baseEnv, python: rt.python,
+    })
+    const test = (t.ok && t.data && typeof t.data === 'object') ? t.data : { ok: false, error: String((t && t.error) || 'unknown error') }
+    return { ok: true, value: { ...data, enabled: v.ok === true, test } }
+  }
+  /** 0.1.4：扫描本机已部署的模型服务（Ollama / LM Studio / llama.cpp / vLLM / …），列出可用模型。 */
+  const bridgeScanLocalModels = async () => {
+    const extra = []
+    const cur = effectiveRuntime().embed
+    if (cur.backend === 'openai' && cur.baseUrl) extra.push(cur.baseUrl)
+    const servers = await scanLocalServers({ extraUrls: extra })
+    return { ok: true, value: { servers } }
+  }
   const bridgeMutate = async (body) => {
     switch (body?.op) {
       case 'set-runtime': return bridgeSetRuntime(body.value, body.baseRev)
@@ -2321,6 +2424,8 @@ export async function apply(ctx, rawConfig) {
       case 'set-keywords': return bridgeSetKeywords(body.value?.words)
       case 'test-embed': return bridgeTestEmbed()
       case 'reembed-now': return bridgeReembedNow()
+      case 'embed-install-local': return bridgeEmbedInstallLocal()
+      case 'scan-local-models': return bridgeScanLocalModels()
       default: return { ok: false, code: 'unknown-op', message: `unknown mutate op: ${String(body?.op)}` }
     }
   }

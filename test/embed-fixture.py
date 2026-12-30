@@ -99,6 +99,42 @@ def main() -> None:
         out["status"] = {k: st[k] for k in ("backend", "produces_vectors", "vectored", "active", "dim")}
         out["rollback"] = system.rollback_param("rrf_w_sem", db_path=dbp)
         out["ids"] = {"a": a, "b": b, "c": c}
+
+        # 8) 一键配置本地模型：依赖已在 → 直接成功；缺依赖 → pip 安装（失败换镜像重试；成功则复查可导入）
+        out["install_present"] = embed.install_local("json")
+        real_run = embed.subprocess.run
+        real_has = embed._has_module
+
+        class _R:
+            def __init__(self, code, txt):
+                self.returncode, self.stdout, self.stderr = code, txt, ""
+
+        calls = []
+
+        def fake_run_fail(cmd, **kw):
+            calls.append(list(cmd))
+            return _R(1, "ERROR: Could not fetch URL (simulated SSL failure)")
+
+        try:
+            embed.subprocess.run = fake_run_fail
+            embed._has_module = lambda name: False if name == "fastembed" else real_has(name)
+            out["install_fail"] = embed.install_local("fastembed")
+            out["install_fail_calls"] = len(calls)
+            # 成功路径：首次检查未装 → pip 成功 → 复查可导入
+            state = {"n": 0}
+
+            def fake_has_then_ok(name):
+                if name != "fastembed":
+                    return real_has(name)
+                state["n"] += 1
+                return state["n"] > 1
+
+            embed._has_module = fake_has_then_ok
+            embed.subprocess.run = lambda cmd, **kw: (calls.append(list(cmd)) or _R(0, "Successfully installed fastembed-0.0.0"))
+            out["install_ok"] = embed.install_local("fastembed")
+        finally:
+            embed.subprocess.run = real_run
+            embed._has_module = real_has
     finally:
         embed.reset_injections()
         shutil.rmtree(tmp, ignore_errors=True)

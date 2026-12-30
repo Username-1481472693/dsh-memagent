@@ -53,6 +53,12 @@ window.__ModuleLoader__.load({
       打分时机: 'When to score', 候选条数: 'Candidates', 词面不足时: 'When lexical hits are few',
       每轮: 'Every turn', 测试打分: 'Test scoring', 端点地址: 'Endpoint URL', 接口密钥: 'API key',
       'embedding 模型': 'embedding model', 本地模型名: 'local model name', 依赖状态: 'Dependencies',
+      一键配置本地模型: 'One-click local setup', 扫描本机: 'Scan this machine',
+      扫描本机已部署的模型服务: 'Scan for locally deployed model servers', 用这个: 'Use this',
+      疑似对话模型: 'chat model?', 已填入: 'filled in', 没有发现本机服务: 'No local server found',
+      没发现疑似: 'No embedding-like model found', 正在扫描: 'Scanning…', 正在安装: 'Installing…',
+      本地模型已就绪: 'local model ready', 安装失败: 'install failed',
+      '点底部「保存」生效': 'press Save at the bottom to apply', 扫描失败: 'scan failed',
       档位: 'backend', 已向量化: 'vectored', 维: 'dims', 上次重建: 'last rebuild',
       不产生向量: 'no vectors', 测试通过: 'test passed', 测试失败: 'test failed',
       引擎状态: 'engine', 最近错误: 'last error', 空: 'empty',
@@ -151,7 +157,7 @@ window.__ModuleLoader__.load({
      * 文案要求（作者拍板）：DSH 档要讲清「为什么默认是占位」，模型打分要讲清「有什么用」。
      * 档位/端点/模型存 settings.json（保存即生效）；语义权重是引擎参数（留痕可回滚、AI 可调）。
      */
-    function EmbedCard({ data, draft, setRt, setParam, paramVal, busy, embedTest, t, onTest, onReembed }) {
+    function EmbedCard({ data, draft, setRt, setParam, paramVal, busy, embedTest, localInstall, scanResult, t, onTest, onReembed, onInstallLocal, onScan, onUseModel }) {
       const embed = draft.runtime.embed || { backend: 'stub', llmCandidates: 30, llmTrigger: 'weak' }
       const setEmbed = (fn) => setRt((r) => { fn(r.embed) })
       const engine = data.embedStatus?.engine || null
@@ -254,6 +260,41 @@ window.__ModuleLoader__.load({
                 className: 'dm-input dm-mono', type: 'text', placeholder: 'bge-m3',
                 value: embed.model || '', onChange: (e) => setEmbed((x) => { x.model = e.target.value }),
               })),
+            // ---- 0.1.4：一键扫描本机已部署的模型服务（Ollama / LM Studio / llama.cpp / vLLM …）----
+            h(Item, {
+              name: t('扫描本机已部署的模型服务'), keyName: 'scan',
+              badges: [{ text: 'Ollama 11434 · LM Studio 1234 · llama.cpp 8080 · vLLM 8000', kind: 'brand' }],
+              hint: '如果你在本机跑过 Ollama / LM Studio / llama.cpp / vLLM 等兼容服务，点扫描会自动发现它们并列出可用模型；点一个疑似 embedding 模型就会把这档的地址和模型名填好，再点底部「保存」即可连接。',
+            },
+              h('div', { className: 'dm-controls' },
+                h('button', { className: 'dm-btn dm-primary', type: 'button', disabled: busy, onClick: onScan },
+                  busy ? `… ${t('正在扫描')}` : `🔍 ${t('扫描本机')}`))),
+            scanResult
+              ? (scanResult.servers && scanResult.servers.length > 0
+                ? h('div', { className: 'dm-scan' }, scanResult.servers.map((sv) => {
+                  const emb = (sv.models || []).filter((m) => m.embeddingLike)
+                  const other = (sv.models || []).filter((m) => !m.embeddingLike)
+                  return h('div', { key: sv.url + sv.kind, className: 'dm-scan-row' },
+                    h('div', { className: 'dm-scan-head' },
+                      h(Badge, { kind: 'brand' }, sv.kind), h('span', { className: 'dm-mono dm-hint' }, sv.url)),
+                    emb.length > 0
+                      ? h('div', { className: 'dm-controls' }, emb.map((m) => h('button', {
+                        key: m.id, type: 'button', className: 'dm-btn dm-primary',
+                        title: `填入 ${sv.url} + ${m.id}`,
+                        onClick: () => onUseModel(sv, m.id),
+                      }, `${t('用这个')} · ${m.id}`)))
+                      : h('div', { className: 'dm-hint warn' },
+                        `${t('没发现疑似')} embedding 模型。若是 Ollama，先在命令行执行 ollama pull bge-m3（或 nomic-embed-text）再点扫描。`),
+                    other.length > 0
+                      ? h('div', { className: 'dm-hint' }, `${t('疑似对话模型')}：`, other.slice(0, 12).map((m) => h('button', {
+                        key: m.id, type: 'button', className: 'dm-chip', title: `${t('用这个')} · ${m.id}`,
+                        onClick: () => onUseModel(sv, m.id),
+                      }, m.id)))
+                      : null)
+                }))
+                : h('div', { className: 'dm-hint warn' },
+                  `${t('没有发现本机服务')}：请确认 Ollama / LM Studio 等已启动；或手动填写上面的地址。常见端口：Ollama 11434、LM Studio 1234、llama.cpp 8080、vLLM 8000。`))
+              : null,
             h('div', { className: 'dm-controls' },
               h('button', { className: 'dm-btn', type: 'button', disabled: busy, onClick: onTest }, `${embedBusyLabel(busy)}${t('测试连接')}`),
               h('button', { className: 'dm-btn', type: 'button', disabled: busy, onClick: onReembed }, `${embedBusyLabel(busy)}${t('重建向量')}`),
@@ -266,7 +307,7 @@ window.__ModuleLoader__.load({
           ? h('div', null,
             h(Item, {
               name: t('本地模型名'), keyName: 'localModel', badges: [depBadge(!!deps.fastembed, 'fastembed'), depBadge(!!deps.numpy, 'numpy'), depBadge(!!deps.onnxruntime, 'onnxruntime')],
-              hint: '进程内 ONNX 模型（CPU 可跑、不出网）。依赖 fastembed：本机 pip 当前无法访问 PyPI，请在命令行手动安装 pip install fastembed，装好后这里的依赖徽标会变绿。首次使用会下载模型文件。',
+              hint: '进程内 ONNX 模型（CPU 可跑、装好后不出网）。点「一键配置本地模型」会自动 pip install fastembed、首次自检时下载模型文件、并把档位切到本档。若本机 pip 无法联网会失败并逐步显示原因——那就改用「OpenAI 兼容端点」档的「扫描本机」连接 Ollama 等本地服务。',
             },
               h('input', {
                 className: 'dm-input dm-mono', type: 'text',
@@ -274,9 +315,19 @@ window.__ModuleLoader__.load({
                 onChange: (e) => setEmbed((x) => { x.localModel = e.target.value }),
               })),
             h('div', { className: 'dm-controls' },
+              h('button', { className: 'dm-btn dm-primary', type: 'button', disabled: busy, onClick: onInstallLocal },
+                busy ? `… ${t('正在安装')}` : `⚡ ${t('一键配置本地模型')}`),
               h('button', { className: 'dm-btn', type: 'button', disabled: busy, onClick: onTest }, `${embedBusyLabel(busy)}${t('测试连接')}`),
               h('button', { className: 'dm-btn', type: 'button', disabled: busy, onClick: onReembed }, `${embedBusyLabel(busy)}${t('重建向量')}`),
               testBadge),
+            localInstall
+              ? h('div', { className: 'dm-install' },
+                (localInstall.steps || []).map((s, i) => h('div', { key: i, className: 'dm-hint' },
+                  `${s.ok ? '✓' : '✗'} ${s.name}：${String(s.detail || '').slice(0, 220)}`)),
+                localInstall.ok
+                  ? h('div', { className: 'dm-hint' }, `✓ ${t('本地模型已就绪')}${localInstall.test && localInstall.test.ok ? `：${localInstall.test.model} · ${localInstall.test.dim} ${t('维')} · ${localInstall.test.ms}ms` : ''}`)
+                  : h('div', { className: 'dm-hint warn' }, `✗ ${localInstall.error || (localInstall.test && localInstall.test.error) || t('安装失败')}`))
+              : null,
             engineLine ? h('div', { className: 'dm-hint' }, `${t('引擎状态')}：${engineLine}`) : null,
             engine?.error ? h('div', { className: 'dm-hint warn' }, `${t('最近错误')}：${engine.error}`) : null)
           : null,
@@ -374,6 +425,8 @@ window.__ModuleLoader__.load({
       // 0.1.4：语义检索卡的自检 / 重建向量状态（非参数，不进草稿）
       const [embedBusy, setEmbedBusy] = useState(false)
       const [embedTest, setEmbedTest] = useState(null)
+      const [localInstall, setLocalInstall] = useState(null) // 一键配置本地模型的步骤回显
+      const [scanResult, setScanResult] = useState(null) // 本机已部署模型服务的扫描结果
       const dirtyRef = useRef(false)
       // 0.1.2：undefined 表示「还没见过第一份 describe」。首次加载只记录当前
       // lastAutoDaily.at，不对旧记录弹桌面通知；之后只有出现新 at 才弹。
@@ -632,6 +685,36 @@ window.__ModuleLoader__.load({
           await load()
         } else showToast(`✗ ${r.message || t('保存失败')}`, 'err')
       }
+      /** 0.1.4：一键配置本地模型——装 fastembed → 切 local 档 → 自检（首次下载模型）；步骤逐条回显。 */
+      const installLocalEmbed = async () => {
+        if (embedBusy) return
+        setEmbedBusy(true); setLocalInstall(null)
+        const r = await post('mutate', { op: 'embed-install-local' })
+        setEmbedBusy(false)
+        if (!r.ok) { setLocalInstall({ ok: false, steps: [], error: r.message || t('安装失败') }); return }
+        const v = r.value || {}
+        setLocalInstall(v)
+        if (v.ok && v.enabled) {
+          dirtyRef.current = false
+          await load()
+          if (v.test && v.test.ok) showToast(`✓ ${t('本地模型已就绪')}：${v.test.model}（${v.test.dim} ${t('维')} · ${v.test.ms}ms）`)
+          else showToast(`⚠ 依赖已装，但自检未通过：${(v.test && v.test.error) || '未知原因'}`)
+        }
+      }
+      /** 0.1.4：扫描本机已部署的模型服务（只读探测，不保存任何设置）。 */
+      const scanLocalModels = async () => {
+        if (embedBusy) return
+        setEmbedBusy(true); setScanResult(null)
+        const r = await post('mutate', { op: 'scan-local-models' })
+        setEmbedBusy(false)
+        if (r.ok) setScanResult(r.value || { servers: [] })
+        else showToast(`✗ ${r.message || t('扫描失败')}`, 'err')
+      }
+      /** 0.1.4：点扫描结果里的模型 → 填入 OpenAI 兼容端点档的地址与模型名（点底部「保存」后生效）。 */
+      const useDiscoveredModel = (server, modelId) => {
+        setRt((r) => { r.embed.backend = 'openai'; r.embed.baseUrl = server.url; r.embed.model = modelId })
+        showToast(`✓ ${t('已填入')} ${modelId} @ ${server.url}，${t('点底部「保存」生效')}`)
+      }
 
       const status = draft.status || {}
 
@@ -657,8 +740,9 @@ window.__ModuleLoader__.load({
           )),
         // ---- 0.1.4 语义检索（常用开关上方）：四档位 + 按档位字段 + 共用语义权重 ----
         h(EmbedCard, {
-          data, draft, setRt, setParam, paramVal, busy: busy || embedBusy, embedTest, t,
+          data, draft, setRt, setParam, paramVal, busy: busy || embedBusy, embedTest, localInstall, scanResult, t,
           onTest: () => void testEmbed(), onReembed: () => void reembedNow(),
+          onInstallLocal: () => void installLocalEmbed(), onScan: () => void scanLocalModels(), onUseModel: useDiscoveredModel,
         }),
         // ---- 常用开关 ----
         h(Section, { title: t('常用开关'), sub: t('AI不可调') },
@@ -1141,6 +1225,12 @@ window.__ModuleLoader__.load({
 .dm-seg-btn.on{background:var(--dsw-alias-brand-primary);color:#fff}
 .dm-seg-btn:disabled{opacity:.5;cursor:not-allowed}
 .dm-range{min-width:180px;accent-color:var(--dsw-alias-brand-primary)}
+.dm-scan{border:1px solid var(--dsw-alias-border-l1);border-radius:10px;padding:10px 12px;margin-top:8px;background:var(--dsw-alias-bg-layer-2)}
+.dm-scan-row{padding:6px 0}
+.dm-scan-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.dm-chip{display:inline-block;margin:2px 4px 2px 0;padding:2px 8px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font-size:11.5px;cursor:pointer}
+.dm-chip:hover{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-brand-primary)}
+.dm-install{border:1px dashed var(--dsw-alias-border-l2);border-radius:10px;padding:8px 12px;margin-top:8px}
 @media (max-width:640px){.dm-channel{flex-direction:column}.dm-controls{flex-direction:column;align-items:flex-start}}
 `.trim()
     const CSS_ID = 'dsh-memagent-ui-css'

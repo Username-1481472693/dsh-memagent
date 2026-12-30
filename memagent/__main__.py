@@ -290,6 +290,8 @@ def main(argv=None) -> int:
     em_sub = em.add_subparsers(dest="embed_cmd", required=True)
     nsp(em_sub, "status")
     nsp(em_sub, "test")
+    em_inst = nsp(em_sub, "install")
+    em_inst.add_argument("--dep", default="fastembed")
 
     re_ = sp("reembed")
     re_.add_argument("--limit", type=int, default=None)
@@ -591,8 +593,10 @@ def _dispatch(args, dbp) -> int:
         from . import embed as _embed
         if args.embed_cmd == "status":
             _out(_embed.status(db_path=dbp))
-        else:
+        elif args.embed_cmd == "test":
             _out(_embed.test(db_path=dbp))
+        else:
+            _out(_embed.install_local(dep=args.dep))
     elif args.cmd == "reembed":
         db.init_db(dbp)  # 幂等
         from . import embed as _embed
