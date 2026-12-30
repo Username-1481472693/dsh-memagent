@@ -423,11 +423,18 @@ def _migrate_nodes(conn: sqlite3.Connection) -> None:
 def _migrate_nodes_v11(conn: sqlite3.Connection) -> None:
     """0.1.4：nodes 加向量元数据列与价值基础分列（加列迁移，数据无损）。"""
     cols = {row[1] for row in conn.execute("PRAGMA table_info(nodes)")}
+    added = False
     for name, ddl in (("embedding_model", "TEXT"),
                       ("embedding_dim", "INTEGER"),
                       ("value_base", "REAL NOT NULL DEFAULT 0")):
         if name not in cols:
             conn.execute(f"ALTER TABLE nodes ADD COLUMN {name} {ddl}")
+            if name == "value_base":
+                added = True
+    if added:
+        # 旧库 value_base 列默认 0，需由 memory.backfill_value_base 一次性回填（recall 懒触发）
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('value_base_pending', '1')")
 
 
 def _migrate_autovacuum_v11(conn: sqlite3.Connection) -> None:

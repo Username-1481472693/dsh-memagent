@@ -74,6 +74,39 @@ def compute_retention(now: datetime, last_access: datetime | None,
     return math.exp(-lam * delta_days / (1.0 + max(0, int(access_count))))
 
 
+def value_base(retention: float, anchor_iso: str | None,
+               now: datetime | None = None) -> float:
+    """0.1.4：价值通道的预计算基础分 = 0.25·retention + 0.15·recency。
+
+    recall 用它对候选做 Top-K 预筛（不再每轮全表算分）。与 recall 里原本的
+    价值分公式的前两项完全一致（recency = exp(-Δt_days/7)），anchor 取
+    last_access 或 created_at。importance 项只在 focus_core 时按候选集现算。"""
+    now = now or datetime.now()
+    anchor = _parse_dt(anchor_iso)
+    age_days = (now - anchor).total_seconds() / 86400.0 if anchor else 0.0
+    recency = math.exp(-max(0.0, age_days) / 7.0)
+    return round(0.25 * float(retention) + 0.15 * recency, 6)
+
+
+def backfill_value_base(db_path=DEFAULT_DB) -> int:
+    """0.1.4：v11 迁移后一次性回填 value_base（旧库列默认 0），清 value_base_pending 标记。"""
+    now = datetime.now()
+    conn = db.connect(db_path)
+    try:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT id, retention, last_access, created_at FROM nodes").fetchall()]
+        for r in rows:
+            conn.execute("UPDATE nodes SET value_base=? WHERE id=?",
+                         (value_base(r["retention"], r["last_access"] or r["created_at"], now),
+                          r["id"]))
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('value_base_pending', '0')")
+        conn.commit()
+        return len(rows)
+    finally:
+        conn.close()
+
+
 def refresh_retention(now: datetime | None = None, db_path=DEFAULT_DB) -> int:
     """批量刷新全部 active 节点的 retention（冷节点遗忘）。
 
@@ -91,8 +124,9 @@ def refresh_retention(now: datetime | None = None, db_path=DEFAULT_DB) -> int:
                 now, _parse_dt(r["last_access"]), _parse_dt(r["created_at"]),
                 r["access_count"], r["importance"], r["emotion_arousal"],
                 r["decay_lambda"])
-            conn.execute("UPDATE nodes SET retention=? WHERE id=?",
-                         (retention, r["id"]))
+            conn.execute("UPDATE nodes SET retention=?, value_base=? WHERE id=?",
+                         (retention, value_base(retention, r["last_access"] or r["created_at"], now),
+                          r["id"]))
         conn.commit()
         return len(rows)
     finally:
@@ -209,12 +243,14 @@ def add_node(node_type: str, content: str, protect_level: int = 3,
     decay_lambda = max(0.0, min(1.0, float(decay_lambda)))
     conn = db.connect(db_path)
     try:
+        ts = _now_iso()
         cur = conn.execute(
             "INSERT INTO nodes(type, protect_level, content, embedding, created_at, "
-            "importance, emotion_arousal, confidence, decay_lambda, expires_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (node_type, protect_level, content, embedding, _now_iso(),
-             importance, emotion_arousal, confidence, decay_lambda, expires_at),
+            "importance, emotion_arousal, confidence, decay_lambda, expires_at, value_base) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (node_type, protect_level, content, embedding, ts,
+             importance, emotion_arousal, confidence, decay_lambda, expires_at,
+             value_base(1.0, ts)),
         )
         _index_node(conn, cur.lastrowid, content)
         conn.commit()
@@ -742,6 +778,8 @@ def recall(query: str, context: list[str] | None = None, limit: int | None = Non
     w_value = _sys.get_param_float("rrf_w_value", 0.5, db_path=db_path)
     # 0.1.4：语义通道权重（默认 0 = 关闭；档位/端点由环境变量 MEMAGENT_EMBED_* 决定）
     w_sem = _sys.get_param_float("rrf_w_sem", 0.0, db_path=db_path)
+    # 0.1.4：价值通道候选预筛条数（Top-K by value_base），默认 200（沿 0.1.1 的 LIMIT 200 口径）
+    value_k = _sys.get_param_int("recall_value_candidates", 200, db_path=db_path)
     slots_cfg = _sys.get_param_json(
         "recall_turn_slots", {"low": 1, "med": 2, "high": 3, "default": 2},
         db_path=db_path) or {}
@@ -768,6 +806,11 @@ def recall(query: str, context: list[str] | None = None, limit: int | None = Non
             "SELECT value FROM meta WHERE key='index_tf_pending'").fetchone()
         if pending is not None and pending[0] == "1":
             rebuild_index(db_path=db_path)
+        # 0.1.4：旧库迁移后 value_base 一次性回填标记（幂等）
+        pending_vb = conn.execute(
+            "SELECT value FROM meta WHERE key='value_base_pending'").fetchone()
+        if pending_vb is not None and pending_vb[0] == "1":
+            backfill_value_base(db_path=db_path)
 
         # ---- 通道一：词面 BM25 ----
         q_counts = tokenize_counts(query)
@@ -776,13 +819,39 @@ def recall(query: str, context: list[str] | None = None, limit: int | None = Non
         # 与后面的访问计数写回共用一次 commit。
         conn.commit()
 
-        # ---- 通道二：价值（全体 active 节点，sim=0 也不丢弃）----
-        # 0.1.3：查询词集合只算一次；sim 走倒排索引批量计算，避免逐节点重复分词。
+        # ---- 通道二：价值（候选集预筛，0.1.4）----
+        # 只对「词面命中 ∪ 预分 Top-K ∪ focus_core 高重要度 ∪ boost/suppress 目标 ∪ 语义命中」
+        # 这些候选算价值分，不再每轮全表扫：value_base = 0.25·retention + 0.15·recency
+        # 已预先算好存列（add_node / recall 写回 / daily refresh_retention 时更新），
+        # 候选按它排序。被截掉的节点在价值通道的名次本就远离前列，对 RRF 前 8 席无竞争力。
         q_set = set(q_counts.keys())
         sim_map = _sim_map_from_index(conn, q_set)
+        sem_vec_hits: list[tuple[int, float]] = []
+        if w_sem > 0:
+            from . import embed as _embed
+            if _embed.produces_vectors():
+                q_vecs = _embed.embed_texts([query], db_path=db_path)
+                q_vec = q_vecs[0] if q_vecs and q_vecs[0] else None
+                if q_vec is not None:
+                    sem_vec_hits = [(h["id"], h["score"]) for h in _embed.cosine_top_k(conn, q_vec, k=50)
+                                    if float(h["score"]) > 0]
+        candidate_ids: set[int] = {nid for nid, _ in lexical} | set(boost.keys()) | \
+            set(sup_map.keys()) | {nid for nid, _ in sem_vec_hits}
+        for r in conn.execute(
+                "SELECT id FROM nodes WHERE status='active' ORDER BY value_base DESC, id ASC LIMIT ?",
+                (max(1, int(value_k)),)):
+            candidate_ids.add(int(r["id"]))
+        if focus_core:
+            for r in conn.execute(
+                    "SELECT id FROM nodes WHERE status='active' ORDER BY importance DESC, id ASC LIMIT 20"):
+                candidate_ids.add(int(r["id"]))
         value_items: list[dict] = []
-        value_rows: list[sqlite3.Row] = conn.execute(
-            "SELECT * FROM nodes WHERE status='active'").fetchall()
+        value_rows: list[sqlite3.Row] = []
+        if candidate_ids:
+            ph = ",".join("?" * len(candidate_ids))
+            value_rows = conn.execute(
+                f"SELECT * FROM nodes WHERE status='active' AND id IN ({ph})",
+                tuple(candidate_ids)).fetchall()
         for r in value_rows:
             sim = sim_map.get(r["id"], 0.0) if sim_map is not None \
                 else similarity(query, r["content"])
@@ -864,11 +933,7 @@ def recall(query: str, context: list[str] | None = None, limit: int | None = Non
             sem_backend = _embed.backend()
             sem_hits: list[tuple[int, float]] = []
             if _embed.produces_vectors(sem_backend):
-                q_vecs = _embed.embed_texts([query], db_path=db_path)
-                q_vec = q_vecs[0] if q_vecs and q_vecs[0] else None
-                if q_vec is not None:
-                    sem_hits = [(h["id"], h["score"]) for h in _embed.cosine_top_k(conn, q_vec, k=50)
-                                if float(h["score"]) > 0]
+                sem_hits = sem_vec_hits
             elif sem_backend == "dsh" and _embed.llm_scoring_enabled():
                 need = _embed.llm_trigger() == "always" or len(lexical) < limit_max
                 if need:
@@ -956,9 +1021,9 @@ def recall(query: str, context: list[str] | None = None, limit: int | None = Non
             mark = 1 if float(r["confidence"]) < PENDING_RECONSTRUCT_CONFIDENCE else 0
             conn.execute(
                 "UPDATE nodes SET last_access=?, access_count=access_count+1, retention=?, "
-                "pending_reconstruct=? "
+                "pending_reconstruct=?, value_base=? "
                 "WHERE id=?",
-                (now_iso, retention, mark, it["id"]),
+                (now_iso, retention, mark, value_base(retention, now_iso, now), it["id"]),
             )
         conn.commit()
         return result

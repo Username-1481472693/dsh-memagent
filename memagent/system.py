@@ -67,6 +67,12 @@ PARAM_SPECS = {
     # ---- 0.1.4：语义检索第 3 通道权重（档位/端点/模型属于模型端点配置，存 settings.json，
     #      不进参数表；这里只放排序权重，AI 可调、留痕可回滚）----
     "rrf_w_sem": {"default": "0", "desc": "语义通道权重（0~1；0 = 不使用语义信号）"},
+    # ---- 0.1.4：价值通道预筛 + 日志/状态表保洁（housekeeping）----
+    "recall_value_candidates": {"default": "200", "desc": "价值通道候选预筛条数（Top-K by value_base）"},
+    "log_keep_days": {"default": "90", "desc": "hook_trigger_log 保留天数"},
+    "log_keep_per_hook": {"default": "200", "desc": "每个钩子至少保留的最近日志条数（0=只按天）"},
+    "affect_keep_rows": {"default": "1000", "desc": "affect_state 情绪历史保留行数"},
+    "turns_keep_days": {"default": "0", "desc": "已消费原始对话保留天数（0=永不删除）"},
 }
 
 VALID_SOURCES = ("manual", "ai")
@@ -81,7 +87,9 @@ _NUMERIC_PARAM_KEYS = ("temp_intent_days", "match_threshold", "cluster_radius",
                        "pulse_recent_turn_gate_minutes", "pulse_dedup_days",
                        "backup_keep_days", "goal_dormant_days", "goal_dormant_drive",
                        "belief_daily_cap", "recall_limit_max", "rrf_k",
-                        "rrf_w_lex", "rrf_w_value", "bm25_k1", "bm25_b", "rrf_w_sem")
+                        "rrf_w_lex", "rrf_w_value", "bm25_k1", "bm25_b", "rrf_w_sem",
+                        "recall_value_candidates", "log_keep_days", "log_keep_per_hook",
+                        "affect_keep_rows", "turns_keep_days")
 _TIME_PARAM_KEYS = ("pulse_quiet_start", "pulse_quiet_end")
 # 数值键的合法范围（闭区间）——防止 AI 把冷却调成负数等绕过安全阀
 _NUMERIC_RANGES = {
@@ -110,6 +118,11 @@ _NUMERIC_RANGES = {
     "bm25_k1": (0.0, 5.0),
     "bm25_b": (0.0, 1.0),
     "rrf_w_sem": (0.0, 1.0),
+    "recall_value_candidates": (50, 2000),
+    "log_keep_days": (7, 3650),
+    "log_keep_per_hook": (0, 5000),
+    "affect_keep_rows": (100, 100000),
+    "turns_keep_days": (0, 3650),
 }
 
 

@@ -112,7 +112,7 @@ export const AI_PARAM_KEYS = new Set([
   'pulse_recent_turn_gate_minutes', 'pulse_dedup_days', 'intent_daily_cap',
   'inject_char_budget', 'intent_inject_count', 'cluster_radius', 'match_threshold',
   'recall_limit_max', 'recall_turn_slots', 'rrf_k', 'rrf_w_lex', 'rrf_w_value',
-  'bm25_k1', 'bm25_b', 'rrf_w_sem',
+  'bm25_k1', 'bm25_b', 'rrf_w_sem', 'recall_value_candidates',
   // B 组
   'temp_intent_days', 'sleep_decay_factor', 'cooldown_minutes', 'drive_abandon_days',
   'goal_dormant_days', 'goal_dormant_drive', 'belief_daily_cap', 'intent_keep_days',

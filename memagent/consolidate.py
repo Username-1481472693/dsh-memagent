@@ -652,28 +652,42 @@ def resolve_conflicts(threshold: float = CONFLICT_SIM_THRESHOLD,
 
 def apply_suppress_edges(threshold: float = SUPPRESS_SIM_THRESHOLD,
                          db_path=DEFAULT_DB) -> int:
-    """相似度高（规则）的节点对建立抑制边（同现时低分者被压低）。返回新建边数。"""
+    """相似度高（规则）的节点对建立抑制边（同现时低分者被压低）。返回新建边数。
+
+    0.1.4：不再 O(N²) 双循环——抑制边要求双向词面覆盖 ≥ threshold（>0），没有共同
+    token 的节点对不可能达标，所以先用倒排索引 node_index 枚举「共享 token」的候选对，
+    再算相似度。节点数上千时从「全量两两」降到「共享词的才比较」。"""
     conn = db.connect(db_path)
     try:
-        nodes = [dict(r) for r in conn.execute(
-            "SELECT * FROM nodes WHERE status='active'").fetchall()]
+        nodes = {r["id"]: dict(r) for r in conn.execute(
+            "SELECT id, content FROM nodes WHERE status='active'").fetchall()}
+        pair_rows = conn.execute(
+            "SELECT DISTINCT a.node_id AS a, b.node_id AS b FROM node_index a "
+            "JOIN node_index b ON a.token = b.token AND a.node_id < b.node_id "
+            "JOIN nodes na ON na.id = a.node_id AND na.status='active' "
+            "JOIN nodes nb ON nb.id = b.node_id AND nb.status='active'").fetchall()
+        existing = set()
+        for r in conn.execute(
+                "SELECT source_id, target_id FROM edges WHERE edge_type='suppress' "
+                "AND status='active'").fetchall():
+            existing.add((min(int(r["source_id"]), int(r["target_id"])),
+                          max(int(r["source_id"]), int(r["target_id"]))))
         created = 0
-        for i in range(len(nodes)):
-            for j in range(i + 1, len(nodes)):
-                a, b = nodes[i], nodes[j]
-                if _bidir_sim(a["content"], b["content"]) < threshold:
-                    continue
-                dup = conn.execute(
-                    "SELECT id FROM edges WHERE edge_type='suppress' AND "
-                    "((source_id=? AND target_id=?) OR (source_id=? AND target_id=?))",
-                    (a["id"], b["id"], b["id"], a["id"])).fetchone()
-                if dup:
-                    continue
-                conn.execute(
-                    "INSERT INTO edges(source_id, target_id, edge_type, weight, status, "
-                    "created_at) VALUES (?,?,?,?,?,?)",
-                    (a["id"], b["id"], "suppress", 1.0, "active", _now_iso()))
-                created += 1
+        for pr in pair_rows:
+            ia, ib = int(pr["a"]), int(pr["b"])
+            a, b = nodes.get(ia), nodes.get(ib)
+            if a is None or b is None:
+                continue
+            if _bidir_sim(a["content"], b["content"]) < threshold:
+                continue
+            if (ia, ib) in existing:
+                continue
+            existing.add((ia, ib))
+            conn.execute(
+                "INSERT INTO edges(source_id, target_id, edge_type, weight, status, "
+                "created_at) VALUES (?,?,?,?,?,?)",
+                (ia, ib, "suppress", 1.0, "active", _now_iso()))
+            created += 1
         conn.commit()
         return created
     finally:
@@ -1368,6 +1382,61 @@ def _daily_backup(now: datetime, db_path) -> dict:
     return {"out": str(out), "removed": removed}
 
 
+# ------------------------------------------------------------- 0.1.4：日志/状态表保洁
+def housekeeping(now: datetime | None = None, db_path=DEFAULT_DB) -> dict:
+    """0.1.4：只增不减的日志/状态表按参数清理（daily 在 consume 之后、backup 之前调用）。
+
+    - hook_trigger_log：早于 log_keep_days 且不在该钩子最近 log_keep_per_hook 条内的行；
+    - affect_state：只留最近 affect_keep_rows 行（引擎只读最新一条，旧行纯历史）；
+    - turns：turns_keep_days>0 时删除「已消费且早于 N 天」的原始对话（未消费永不删）。
+    删除量 ≥ 1000 行时做一次 PRAGMA incremental_vacuum（v11 迁移已切 auto_vacuum）。
+    """
+    from . import system as _sys
+    now = now or _now()
+    keep_days = int(_sys.get_param_int("log_keep_days", 90, db_path=db_path))
+    per_hook = int(_sys.get_param_int("log_keep_per_hook", 200, db_path=db_path))
+    affect_keep = int(_sys.get_param_int("affect_keep_rows", 1000, db_path=db_path))
+    turns_days = int(_sys.get_param_int("turns_keep_days", 0, db_path=db_path))
+    cutoff = _now_iso(now - timedelta(days=keep_days))
+    out = {"htl_deleted": 0, "affect_deleted": 0, "turns_deleted": 0, "vacuumed": False}
+    conn = db.connect(db_path)
+    try:
+        cur = conn.execute(
+            "DELETE FROM hook_trigger_log WHERE id IN ("
+            " SELECT id FROM ("
+            "  SELECT id, created_at, ROW_NUMBER() OVER ("
+            "   PARTITION BY COALESCE(hook_id, -1) ORDER BY id DESC) AS rn"
+            "  FROM hook_trigger_log)"
+            " WHERE created_at < ? AND rn > ?)",
+            (cutoff, max(0, per_hook)))
+        out["htl_deleted"] = max(0, cur.rowcount or 0)
+        cur = conn.execute(
+            "DELETE FROM affect_state WHERE id < ("
+            " SELECT id FROM affect_state ORDER BY id DESC LIMIT 1 OFFSET ?)",
+            (max(1, affect_keep) - 1,))
+        out["affect_deleted"] = max(0, cur.rowcount or 0)
+        if turns_days > 0:
+            tcut = (now - timedelta(days=turns_days)).strftime("%Y-%m-%d")
+            cur = conn.execute(
+                "DELETE FROM turns WHERE consumed_at IS NOT NULL AND day < ?", (tcut,))
+            out["turns_deleted"] = max(0, cur.rowcount or 0)
+        conn.commit()
+    finally:
+        conn.close()
+    deleted = out["htl_deleted"] + out["affect_deleted"] + out["turns_deleted"]
+    if deleted >= 1000:
+        try:
+            conn = db.connect(db_path)
+            try:
+                conn.execute("PRAGMA incremental_vacuum(2000)")
+                out["vacuumed"] = True
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001 —— 回收失败不影响保洁结果
+            pass
+    return out
+
+
 # ------------------------------------------------------------- 每日整理（骨架）
 def _unconsumed_days_before(day: str, db_path) -> list[str]:
     """错过整理的往日（含未消费 turn 且早于当日），升序返回。"""
@@ -1797,6 +1866,9 @@ def run_daily(now: datetime | None = None, db_path=DEFAULT_DB,
         # 0.1.2：整理成功消费后清除步骤级断点（失败时保留，供下次续跑）
         _clear_daily_checkpoint(db_path)
         summary["consumed"] = consumed
+        # 步骤11.7 日志/状态表保洁（0.1.4）：触发日志 / 情绪历史 / 已消费旧对话按参数清理
+        step = "housekeeping"
+        summary["housekeeping"] = housekeeping(now=now, db_path=db_path)
         # 步骤12 每日快照备份（整理完成后状态）
         step = "backup"
         summary["backup"] = _daily_backup(now, db_path)
