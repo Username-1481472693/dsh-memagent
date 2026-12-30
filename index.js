@@ -2392,20 +2392,27 @@ export async function apply(ctx, rawConfig) {
     }
     const data = r.data
     if (!data.ok) return { ok: true, value: { ...data, enabled: false } }
-    const raw = readRuntimeSettings()
     const cur = effectiveRuntime().embed
-    const v = validateEmbedSettings({ ...cur, backend: 'local' }, cur)
-    if (v.ok) {
-      raw.embed = v.embed
-      bumpSettingsRev(raw)
-      writeRuntimeSettings(raw)
-      statusCache = null
-    }
+    // 用 local 档的临时环境先自检（不改已保存设置）；首次会下载模型——HF 直连不通时
+    // embed.py 会自动改试 hf-mirror。自检通过才把档位切到 local；失败则保持原档位。
+    const localEnv = { ...baseEnv, ...embedEnvOf({ ...cur, backend: 'local' }) }
     const t = await runCli(config, ['embed', 'test'], {
-      timeoutMs: EMBED_INSTALL_TIMEOUT_MS, cwd: rt.cwd, env: baseEnv, python: rt.python,
+      timeoutMs: EMBED_INSTALL_TIMEOUT_MS, cwd: rt.cwd, env: localEnv, python: rt.python,
     })
     const test = (t.ok && t.data && typeof t.data === 'object') ? t.data : { ok: false, error: String((t && t.error) || 'unknown error') }
-    return { ok: true, value: { ...data, enabled: v.ok === true, test } }
+    let enabled = false
+    if (test.ok) {
+      const raw = readRuntimeSettings()
+      const v = validateEmbedSettings({ ...cur, backend: 'local' }, cur)
+      if (v.ok) {
+        raw.embed = v.embed
+        bumpSettingsRev(raw)
+        writeRuntimeSettings(raw)
+        statusCache = null
+        enabled = true
+      }
+    }
+    return { ok: true, value: { ...data, enabled, test } }
   }
   /** 0.1.4：扫描本机已部署的模型服务（Ollama / LM Studio / llama.cpp / vLLM / …），列出可用模型。 */
   const bridgeScanLocalModels = async () => {

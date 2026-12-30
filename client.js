@@ -324,9 +324,9 @@ window.__ModuleLoader__.load({
               ? h('div', { className: 'dm-install' },
                 (localInstall.steps || []).map((s, i) => h('div', { key: i, className: 'dm-hint' },
                   `${s.ok ? '✓' : '✗'} ${s.name}：${String(s.detail || '').slice(0, 220)}`)),
-                localInstall.ok
+                (localInstall.ok && localInstall.test && localInstall.test.ok)
                   ? h('div', { className: 'dm-hint' }, `✓ ${t('本地模型已就绪')}${localInstall.test && localInstall.test.ok ? `：${localInstall.test.model} · ${localInstall.test.dim} ${t('维')} · ${localInstall.test.ms}ms` : ''}`)
-                  : h('div', { className: 'dm-hint warn' }, `✗ ${localInstall.error || (localInstall.test && localInstall.test.error) || t('安装失败')}`))
+                  : h('div', { className: 'dm-hint warn' }, `✗ ${localInstall.error || (localInstall.test && localInstall.test.error) || (localInstall.ok ? '自检未通过' : t('安装失败'))}`))
               : null,
             engineLine ? h('div', { className: 'dm-hint' }, `${t('引擎状态')}：${engineLine}`) : null,
             engine?.error ? h('div', { className: 'dm-hint warn' }, `${t('最近错误')}：${engine.error}`) : null)

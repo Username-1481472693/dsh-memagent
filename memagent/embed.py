@@ -201,18 +201,41 @@ def _http_embeddings(texts: list[str]) -> list[list[float]]:
     return out
 
 
-def _local_embeddings(texts: list[str]) -> list[list[float]]:
-    """进程内 fastembed；未安装返回空串错误由调用方退回词面。"""
+def _load_local_model(name: str):
+    """加载 fastembed 模型（进程内缓存）。HF 直连失败（国内网络常见）自动改试 hf-mirror。"""
     global _LOCAL_MODEL
+    if _LOCAL_MODEL is not None and getattr(_LOCAL_MODEL, "_dafeiyu_model", None) == name:
+        return _LOCAL_MODEL
     try:
         from fastembed import TextEmbedding  # type: ignore
     except ImportError:
         raise EmbedError("fastembed 未安装（本机 pip 可执行：pip install fastembed）") from None
+    try:
+        model = TextEmbedding(model_name=name)
+    except Exception as first_err:  # noqa: BLE001 —— 尝试镜像兜底
+        mirror = (os.environ.get("MEMAGENT_HF_ENDPOINT") or "https://hf-mirror.com").strip()
+        prev = os.environ.get("HF_ENDPOINT")
+        os.environ["HF_ENDPOINT"] = mirror
+        try:
+            model = TextEmbedding(model_name=name)
+        except Exception as second_err:  # noqa: BLE001
+            if prev is None:
+                os.environ.pop("HF_ENDPOINT", None)
+            else:
+                os.environ["HF_ENDPOINT"] = prev
+            raise EmbedError(
+                f"本地模型加载失败：{second_err}（已改试 {mirror}；首次需能访问 HF 或镜像）"
+            ) from first_err
+    model._dafeiyu_model = name  # type: ignore[attr-defined]
+    _LOCAL_MODEL = model
+    return model
+
+
+def _local_embeddings(texts: list[str]) -> list[list[float]]:
+    """进程内 fastembed；未安装/模型下载失败由调用方退回词面。"""
     name = model_name() or DEFAULT_LOCAL_MODEL
-    if _LOCAL_MODEL is None or getattr(_LOCAL_MODEL, "_dafeiyu_model", None) != name:
-        _LOCAL_MODEL = TextEmbedding(model_name=name)
-        _LOCAL_MODEL._dafeiyu_model = name  # type: ignore[attr-defined]
-    return [list(map(float, v)) for v in _LOCAL_MODEL.embed(texts)]
+    model = _load_local_model(name)
+    return [list(map(float, v)) for v in model.embed(texts)]
 
 
 def embed_texts(texts, db_path=DEFAULT_DB) -> list[list[float]] | None:
