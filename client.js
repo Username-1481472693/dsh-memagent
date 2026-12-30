@@ -176,6 +176,9 @@ window.__ModuleLoader__.load({
       // Item.badges 只接受 {kind, text} 纯对象（由 Item 自己渲染成 Badge），不能传元素
       const depBadge = (ok, label) => ({ kind: ok ? 'ok' : 'off', text: `${label} ${ok ? '✓' : '✗'}` })
       const semValue = paramVal('rrf_w_sem') || '0'
+      // 语义权重的「AI 可自行调整」开关状态（与 ParamRow 同口径：显式值优先，未设置时取默认）
+      const semAiChecked = draft.runtime.aiAdjust.rrf_w_sem === true
+        || (draft.runtime.aiAdjust.rrf_w_sem === undefined && aiDefaultOn('rrf_w_sem', data))
       return h(Section, { title: t('语义检索'), sub: '让「换了说法的记忆」也能被想起 · 关闭时与现在完全一致' },
         h(Item, {
           name: t('语义来源'), keyName: 'embed.backend', badges: [{ text: `${t('默认')} ${t('关闭')}` }],
@@ -335,14 +338,18 @@ window.__ModuleLoader__.load({
         // ---- 共用：语义权重（引擎参数）----
         h(Item, {
           name: t('语义权重'), keyName: 'rrf_w_sem',
-          badges: [{ text: `${t('默认')} 0` }, { text: `${t('范围')} 0~1` }, { text: t('AI可自行调整') }],
-          hint: '0 = 不使用语义信号（即使上面选了档位，召回也和现在一样）；0.3~0.5 = 词面为主、语义为辅；大于 0.7 = 更信语义。这是引擎参数：改动留痕、可回滚，AI 可在开关打开时调整。',
+          badges: [{ text: `${t('默认')} 0` }, { text: `${t('范围')} 0~1` }],
+          hint: '0 = 不使用语义信号（即使上面选了档位，召回也和现在一样）；0.3~0.5 = 词面为主、语义为辅；大于 0.7 = 更信语义。这是引擎参数：改动留痕、可回滚；打开右侧「AI 可自行调整」后 AI 才可通过 params_set 调整它（默认关）。',
         },
           h('input', {
             className: 'dm-range', type: 'range', min: 0, max: 1, step: 0.05, value: semValue,
             onChange: (e) => setParam('rrf_w_sem', e.target.value),
           }),
-          h('span', { className: 'dm-mono' }, semValue)))
+          h('span', { className: 'dm-mono' }, semValue),
+          h(AiToggle, {
+            checked: semAiChecked, defaultOn: aiDefaultOn('rrf_w_sem', data),
+            onChange: (v) => setRt((r) => { r.aiAdjust.rrf_w_sem = v }),
+          })))
     }
 
     /** 测试/重建按钮进行中时加个前缀，避免重复点击的误感。 */

@@ -179,6 +179,14 @@ async function main() {
     if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath)
   }
   console.log('✓ embed CLI：stub 自检 / status / rrf_w_sem 注册 / dsh 占位语义')
+
+  // ---- 客户端静态检查：语义权重行必须带真正的 AI 可自行调整开关（不是写死的徽标）----
+  const clientSrc = fs.readFileSync(path.join(root, 'client.js'), 'utf8')
+  assert.ok(clientSrc.includes('r.aiAdjust.rrf_w_sem = v'),
+    '语义权重行应有绑定 aiAdjust.rrf_w_sem 的 AiToggle 开关')
+  assert.ok(!clientSrc.includes("badges: [{ text: `${t('默认')} 0` }, { text: `${t('范围')} 0~1` }, { text: t('AI可自行调整') }]"),
+    '语义权重行不应再用写死的「AI可自行调整」徽标')
+  console.log('✓ 客户端：语义权重行带 AI 可自行调整开关')
   console.log('embed.test.mjs 全部通过')
 }
 
