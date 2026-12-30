@@ -21,7 +21,8 @@ from datetime import datetime, timedelta
 
 from . import db, llm
 from .db import DEFAULT_DB
-from .system import HIGH_DRIVE as HIGH_DRIVE_THRESHOLD  # pulse 阈值单一来源
+# 0.1.4：阈值常量移到零依赖的 consts，affect 不再顶层 import system（消除反向依赖）
+from .consts import HIGH_DRIVE as HIGH_DRIVE_THRESHOLD
 
 # ---- 阶段三默认参数 ----
 DEFAULT_VALENCE = 0.0

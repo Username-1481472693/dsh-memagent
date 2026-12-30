@@ -18,13 +18,13 @@ from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
-from . import db
+from . import consts, db
 
 DEFAULT_DB: Path = Path(__file__).resolve().parent / "mem.db"
 
 _RECALL_LIMIT_MAX = 8  # 每轮注入硬上限
 # 低置信节点才标记「待失真重构」（避免每天全量重写 + 版本链膨胀）
-PENDING_RECONSTRUCT_CONFIDENCE = 0.4
+PENDING_RECONSTRUCT_CONFIDENCE = consts.PENDING_RECONSTRUCT_CONFIDENCE
 
 _ASCII_WORD = re.compile(r"[a-zA-Z0-9]+")
 

@@ -14,7 +14,7 @@ import json
 import sqlite3
 from datetime import datetime, timedelta
 
-from . import db, llm
+from . import consts, db, llm
 from .db import DEFAULT_DB
 
 # ---- 可调参数注册表（默认值 = 各模块当前常量）----
@@ -1055,9 +1055,29 @@ def export_snapshot(scope=None, out: str | None = None,
     return snap
 
 
+def _pre_import_backup(db_path) -> str:
+    """0.1.4：replace 前把当前库整库导出到 <db目录>/backups/snapshot-pre-import-<ts>.json。
+    写不出来（磁盘/权限）就抛错，由 import_snapshot 中止 replace——fail-closed。"""
+    from pathlib import Path
+    base = Path(str(db_path)).resolve().parent / "backups"
+    base.mkdir(parents=True, exist_ok=True)
+    out = base / f"snapshot-pre-import-{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    export_snapshot(out=str(out), db_path=db_path)
+    if not out.exists() or out.stat().st_size == 0:
+        raise OSError(f"备份文件未写出: {out}")
+    return str(out)
+
+
 def import_snapshot(path: str, mode: str = "merge",
-                    db_path=DEFAULT_DB) -> dict:
+                    db_path=DEFAULT_DB, yes: bool = False,
+                    dry_run: bool = False) -> dict:
     """导入快照：merge 追加（id 重映射，可重复导入不翻倍）；replace 按范围清空后导入。
+
+    0.1.4 安全闸（CLI 层，见 __main__.py 的 --yes / --dry-run）：
+    - replace 必须显式 yes=True，或在交互终端里输入 YES 确认；非交互环境缺 --yes 直接拒绝。
+    - replace 清表之前自动把当前库备份为 snapshot-pre-import-<时间戳>.json；备份失败中止
+      （fail-closed），返回值带 pre_import_backup 路径。
+    - dry_run=True 只读快照并回报 would_import / would_clear，不做任何写操作。
 
     0.1.2 防重：merge 模式对每一行（去掉自增 id 后）算内容指纹，记进
     import_dedup(table_name, row_hash, new_id)。同一快照或包含相同行的快照
@@ -1067,6 +1087,41 @@ def import_snapshot(path: str, mode: str = "merge",
         raise ValueError("mode 必须是 merge/replace")
     with open(path, encoding="utf-8") as f:
         snap = json.load(f)
+    if not isinstance(snap, dict) or "nodes" not in snap:
+        raise ValueError("快照文件格式不对（缺少 nodes 分区）")
+    # 0.1.4：replace 会清空的表（与下面 DELETE 分支保持一致；供 dry-run 与确认提示用）
+    replace_clear = ("node_versions", "node_events", "node_conflicts",
+                     "dream_candidates", "attention_focus", "attention_residue",
+                     "edges", "nodes", "hook_trigger_log", "hooks",
+                     "param_history", "params", "intents", "care_threads", "goals",
+                     "fact_history", "identity_facts", "turns", "affect_state",
+                     "reflections", "growth_metrics", "proactive_outbox",
+                     "recall_feedback", "import_dedup")
+    if dry_run:
+        counts = {}
+        for k, v in snap.items():
+            if k in ("version", "exported_at", "meta"):
+                continue
+            counts[k] = len(v) if isinstance(v, (list, dict)) else 0
+        return {"mode": mode, "dry_run": True, "would_import": counts,
+                "would_clear": list(replace_clear) if mode == "replace" else [],
+                "pre_import_backup": None}
+    pre_backup = None
+    if mode == "replace":
+        if not yes:
+            import sys as _sys
+            if not _sys.stdin.isatty():
+                raise ValueError(
+                    "replace 会清空 20+ 张表且不可逆：请显式加 --yes，或在交互终端里输入 YES 确认")
+            ans = input(
+                f"⚠ replace 会清空 {len(replace_clear)} 张表且不可逆，并先自动备份当前库。输入 YES 继续: ")
+            if ans.strip().upper() != "YES":
+                raise ValueError("已取消 replace（未做任何修改）")
+        try:
+            pre_backup = _pre_import_backup(db_path)
+        except Exception as e:  # noqa: BLE001 —— 备份失败必须中止，不能继续清表
+            raise ValueError(
+                f"pre-import 备份失败，已中止 replace（未清空任何表）: {type(e).__name__}: {e}") from e
 
     def _row_hash(table: str, row: dict) -> str:
         payload = json.dumps({k: v for k, v in row.items() if k != "id"},
@@ -1121,6 +1176,7 @@ def import_snapshot(path: str, mode: str = "merge",
                 conn.execute("DELETE FROM hook_trigger_log")
 
         stats = {"nodes": 0, "edges": 0, "hooks": 0, "params": 0, "mode": mode}
+        stats["pre_import_backup"] = pre_backup
         stats["skipped"] = 0
         node_map: dict[int, int] = {}
         ncols = ",".join(_IMPORT_NODE_FIELDS)
@@ -1383,8 +1439,8 @@ def import_snapshot(path: str, mode: str = "merge",
 
 
 # ------------------------------------------------------------------- 动机引擎
-HIGH_DRIVE = 0.8            # pulse 触发阈值（与 affect 侧一致）
-PULSE_RESET_DRIVE = 0.6     # 发出开场白后目标驱动力回落值（防连发）
+HIGH_DRIVE = consts.HIGH_DRIVE            # pulse 触发阈值（与 affect 侧共用一个常量）
+PULSE_RESET_DRIVE = consts.PULSE_RESET_DRIVE  # 发出开场白后目标驱动力回落值（防连发）
 
 
 def list_goals(status: str | None = None, db_path=DEFAULT_DB) -> list[dict]:

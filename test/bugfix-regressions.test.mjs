@@ -103,7 +103,7 @@ async function main() {
         'json.dump(snap, open(sp, "w", encoding="utf-8"), ensure_ascii=False)',
         'p2 = r"' + path.join(tmp, 'b3b.db') + '"',
         'db.init_db(p2)',
-        'stats = system.import_snapshot(sp, mode="replace", db_path=p2)',
+        'stats = system.import_snapshot(sp, mode="replace", db_path=p2, yes=True)',
         'c = db.connect(p2); meta = {r[0]: r[1] for r in c.execute("SELECT key,value FROM meta")}; c.close()',
         'print(json.dumps({"meta": meta, "stats_meta": stats.get("meta")}, ensure_ascii=False))',
       ].join('\n')))

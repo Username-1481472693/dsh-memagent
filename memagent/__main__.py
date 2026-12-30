@@ -284,6 +284,10 @@ def main(argv=None) -> int:
     im = sp("import")
     im.add_argument("path")
     im.add_argument("--mode", choices=("merge", "replace"), default="merge")
+    im.add_argument("--yes", action="store_true",
+                    help="replace 必须显式确认（非交互环境缺此参数会拒绝）")
+    im.add_argument("--dry-run", action="store_true", dest="dry_run",
+                    help="只读快照并回报将导入/将清空的表，不做任何写操作")
 
     # ---- 0.1.4：语义检索（档位由环境变量 MEMAGENT_EMBED_* 决定，见 embed.py）----
     em = sp("embed")
@@ -587,7 +591,8 @@ def _dispatch(args, dbp) -> int:
         else:
             _out(snap)
     elif args.cmd == "import":
-        _out(system.import_snapshot(args.path, mode=args.mode, db_path=dbp))
+        _out(system.import_snapshot(args.path, mode=args.mode, db_path=dbp,
+                                    yes=bool(args.yes), dry_run=bool(args.dry_run)))
     elif args.cmd == "embed":
         db.init_db(dbp)  # 幂等
         from . import embed as _embed
