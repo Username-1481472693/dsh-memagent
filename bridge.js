@@ -23,6 +23,8 @@ import { randomUUID } from 'node:crypto'
 
 const MAX_BODY_BYTES = 1024 * 1024
 const COMPLETION_PATHS = new Set(['/v1/chat/completions', '/chat/completions'])
+// 0.1.4：embedding 透传（宿主 llm 服务目前没有 embedding 方法 → 501，Python 侧退回词面/模型打分）
+const EMBEDDING_PATHS = new Set(['/v1/embeddings', '/embeddings'])
 
 /** 读取并限制请求体大小。 */
 function readBody(req) {
@@ -72,6 +74,35 @@ function routeFromHeaders(req) {
   }
 }
 
+/**
+ * 0.1.4：探测宿主 llm 服务是否有 embedding 能力（运行时形状探测，不依赖任何 @deepseek-ai 包）。
+ * 今天 DSH 的 llm 服务只有 stream()，所以通常返回 null；宿主将来提供 embed()/embeddings.create()
+ * 时自动点亮。返回 async (texts, {model}) => number[][]，或 null。
+ */
+function resolveEmbedFn(ctx) {
+  const llm = ctx.get('llm')
+  if (!llm || typeof llm !== 'object') return null
+  const normalize = (result) => {
+    const list = Array.isArray(result) ? result
+      : Array.isArray(result?.data) ? result.data
+        : Array.isArray(result?.embeddings) ? result.embeddings
+          : Array.isArray(result?.vectors) ? result.vectors : null
+    if (!list) throw new Error('unexpected embedding response shape')
+    return list.map((item) => {
+      const vec = Array.isArray(item) ? item : item?.embedding ?? item?.vector
+      if (!Array.isArray(vec)) throw new Error('unexpected embedding item shape')
+      return vec.map(Number)
+    })
+  }
+  if (typeof llm.embed === 'function') {
+    return async (texts, { model }) => normalize(await llm.embed({ input: texts, model }))
+  }
+  if (llm.embeddings && typeof llm.embeddings.create === 'function') {
+    return async (texts, { model }) => normalize(await llm.embeddings.create({ input: texts, model }))
+  }
+  return null
+}
+
 /** 一次请求的完整输出（非流式；memagent 不读流）。 */
 async function complete(ctx, { prompt, route, maxTokens, temperature, timeoutMs }) {
   const llm = ctx.get('llm')
@@ -110,10 +141,11 @@ async function complete(ctx, { prompt, route, maxTokens, temperature, timeoutMs 
  * @param options.logger 宿主 logger
  * @param options.maxTokens 单次回答上限，默认 8192
  * @param options.timeoutMs 单次调用超时，默认 180000
- * @returns {{ baseURL: string, apiKey: string, close: () => void }}
+ * @returns {{ baseURL: string, apiKey: string, hostEmbeddings: boolean, close: () => void }}
  */
 export async function startLlmBridge(ctx, { logger, maxTokens = 8192, timeoutMs = 180000 } = {}) {
   const apiKey = randomUUID()
+  const embedFn = resolveEmbedFn(ctx)
   const server = http.createServer(async (req, res) => {
     const respond = (status, payload) => {
       const body = JSON.stringify(payload)
@@ -133,6 +165,29 @@ export async function startLlmBridge(ctx, { logger, maxTokens = 8192, timeoutMs 
     const auth = req.headers.authorization
     if (auth !== `Bearer ${apiKey}`) {
       respond(401, { error: { message: 'invalid api key', type: 'invalid_request_error' } })
+      return
+    }
+    if (EMBEDDING_PATHS.has(pathname)) {
+      // 0.1.4：OpenAI 形状的 /embeddings 透传。宿主没有 embedding 能力 → 501，
+      // Python 侧（embed.py）归一化为 None 并退回词面；有能力则返回 {data:[{embedding}]}。
+      if (embedFn === null) {
+        respond(501, { error: { message: 'host llm service has no embedding capability', type: 'unsupported' } })
+        return
+      }
+      try {
+        const body = JSON.parse(await readBody(req))
+        const input = Array.isArray(body.input) ? body.input.map((x) => String(x ?? '')) : [String(body.input ?? '')]
+        const vectors = await embedFn(input, { model: body.model })
+        respond(200, {
+          object: 'list',
+          model: String(body.model ?? ''),
+          data: vectors.map((embedding, index) => ({ object: 'embedding', index, embedding })),
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (typeof logger?.warn === 'function') logger.warn(`[dafeiyu/bridge] embeddings: ${message}`)
+        respond(502, { error: { message, type: 'upstream_error' } })
+      }
       return
     }
     try {
@@ -180,6 +235,7 @@ export async function startLlmBridge(ctx, { logger, maxTokens = 8192, timeoutMs 
   return {
     baseURL: `http://127.0.0.1:${port}/v1`,
     apiKey,
+    hostEmbeddings: embedFn !== null,
     close: () => {
       try { server.close() } catch { /* already closed */ }
     },

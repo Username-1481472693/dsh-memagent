@@ -14,7 +14,7 @@ import json
 import sqlite3
 from datetime import datetime, timedelta
 
-from . import db, llm
+from . import consts, db, llm
 from .db import DEFAULT_DB
 
 # ---- 可调参数注册表（默认值 = 各模块当前常量）----
@@ -52,12 +52,33 @@ PARAM_SPECS = {
     "goal_dormant_days": {"default": "14", "desc": "低驱目标 N 天未更新转休眠"},
     "goal_dormant_drive": {"default": "0.3", "desc": "转休眠的 drive 上限"},
     "belief_daily_cap": {"default": "1", "desc": "每日信念候选上限（人工审核）"},
+    # ---- 0.1.2：混合检索参数正式注册（此前只被 memory.py 用内联默认读取，
+    #      params show 看不到、无范围校验；现在与 UI / AI 调参白名单对齐）----
+    "recall_limit_max": {"default": "8", "desc": "每轮召回总条数上限（含当日对话席位）"},
+    "recall_turn_slots": {
+        "default": json.dumps({"low": 1, "med": 2, "high": 3, "default": 2},
+                              ensure_ascii=False),
+        "desc": "当日原始对话固定席位(JSON)：low/med/high/default 各 0~10"},
+    "rrf_k": {"default": "60", "desc": "RRF 平滑常数（调大→名次差距影响变小）"},
+    "rrf_w_lex": {"default": "0.5", "desc": "词面通道权重（0~1）"},
+    "rrf_w_value": {"default": "0.5", "desc": "价值通道权重（0~1）"},
+    "bm25_k1": {"default": "1.2", "desc": "BM25 词频饱和速度"},
+    "bm25_b": {"default": "0.75", "desc": "BM25 文档长度归一（0~1）"},
+    # ---- 0.1.4：语义检索第 3 通道权重（档位/端点/模型属于模型端点配置，存 settings.json，
+    #      不进参数表；这里只放排序权重，AI 可调、留痕可回滚）----
+    "rrf_w_sem": {"default": "0", "desc": "语义通道权重（0~1；0 = 不使用语义信号）"},
+    # ---- 0.1.4：价值通道预筛 + 日志/状态表保洁（housekeeping）----
+    "recall_value_candidates": {"default": "200", "desc": "价值通道候选预筛条数（Top-K by value_base）"},
+    "log_keep_days": {"default": "90", "desc": "hook_trigger_log 保留天数"},
+    "log_keep_per_hook": {"default": "200", "desc": "每个钩子至少保留的最近日志条数（0=只按天）"},
+    "affect_keep_rows": {"default": "1000", "desc": "affect_state 情绪历史保留行数"},
+    "turns_keep_days": {"default": "0", "desc": "已消费原始对话保留天数（0=永不删除）"},
 }
 
 VALID_SOURCES = ("manual", "ai")
 
 # 需要合法 JSON（对象）的参数键 / 需要数值的参数键（写入前校验，防脏值入库）
-_JSON_PARAM_KEYS = ("modulate_map", "seed")
+_JSON_PARAM_KEYS = ("modulate_map", "seed", "recall_turn_slots")
 _NUMERIC_PARAM_KEYS = ("temp_intent_days", "match_threshold", "cluster_radius",
                        "sleep_decay_factor", "cooldown_minutes",
                        "drive_abandon_days", "inject_char_budget",
@@ -65,7 +86,10 @@ _NUMERIC_PARAM_KEYS = ("temp_intent_days", "match_threshold", "cluster_radius",
                        "pulse_min_gap_minutes", "pulse_daily_cap",
                        "pulse_recent_turn_gate_minutes", "pulse_dedup_days",
                        "backup_keep_days", "goal_dormant_days", "goal_dormant_drive",
-                       "belief_daily_cap")
+                       "belief_daily_cap", "recall_limit_max", "rrf_k",
+                        "rrf_w_lex", "rrf_w_value", "bm25_k1", "bm25_b", "rrf_w_sem",
+                        "recall_value_candidates", "log_keep_days", "log_keep_per_hook",
+                        "affect_keep_rows", "turns_keep_days")
 _TIME_PARAM_KEYS = ("pulse_quiet_start", "pulse_quiet_end")
 # 数值键的合法范围（闭区间）——防止 AI 把冷却调成负数等绕过安全阀
 _NUMERIC_RANGES = {
@@ -87,6 +111,18 @@ _NUMERIC_RANGES = {
     "goal_dormant_days": (1, 365),
     "goal_dormant_drive": (0.0, 1.0),
     "belief_daily_cap": (0, 5),
+    "recall_limit_max": (1, 20),
+    "rrf_k": (1, 1000),
+    "rrf_w_lex": (0.0, 1.0),
+    "rrf_w_value": (0.0, 1.0),
+    "bm25_k1": (0.0, 5.0),
+    "bm25_b": (0.0, 1.0),
+    "rrf_w_sem": (0.0, 1.0),
+    "recall_value_candidates": (50, 2000),
+    "log_keep_days": (7, 3650),
+    "log_keep_per_hook": (0, 5000),
+    "affect_keep_rows": (100, 100000),
+    "turns_keep_days": (0, 3650),
 }
 
 
@@ -103,6 +139,21 @@ def _parse_ts(s: str | None) -> datetime | None:
 
 def validate_param_value(key: str, value: str) -> str:
     """校验参数值并返回规范化字符串；非法值抛 ValueError。"""
+    if key == "recall_turn_slots":
+        try:
+            data = json.loads(value)
+        except ValueError:
+            raise ValueError(f"参数 {key} 需要合法 JSON 值") from None
+        if not isinstance(data, dict):
+            raise ValueError(f"参数 {key} 需要 JSON 对象（dict）")
+        for slot in ("low", "med", "high", "default"):
+            if slot in data:
+                v = data[slot]
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise ValueError(f"{key}.{slot} 必须是整数")
+                if not (0 <= v <= 10):
+                    raise ValueError(f"{key}.{slot} 必须在 0~10 之间")
+        return value
     if key in _JSON_PARAM_KEYS:
         try:
             data = json.loads(value)
@@ -274,6 +325,78 @@ def list_params(db_path=DEFAULT_DB) -> list[dict]:
             for k, s in PARAM_SPECS.items()]
 
 
+def status_report(db_path=DEFAULT_DB) -> dict:
+    """只读健康状态（插件页「状态概览」与整理触发器判断用）。
+
+    库未初始化时不抛错：counts 归零、meta 为空。"""
+    conn = db.connect(db_path)
+    try:
+        try:
+            meta = {r["key"]: r["value"] for r in conn.execute(
+                "SELECT key, value FROM meta")}
+        except sqlite3.OperationalError:
+            meta = {}
+        counts = {}
+        for t in ("nodes", "turns", "edges", "hooks", "goals", "identity_facts",
+                  "intents", "care_threads", "reflections"):
+            try:
+                counts[t] = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            except sqlite3.OperationalError:
+                counts[t] = 0
+        today = datetime.now().strftime("%Y-%m-%d")
+        try:
+            turns_today = conn.execute(
+                "SELECT COUNT(*) FROM turns WHERE day=?", (today,)).fetchone()[0]
+            unconsumed_today = conn.execute(
+                "SELECT COUNT(*) FROM turns WHERE day=? AND consumed_at IS NULL",
+                (today,)).fetchone()[0]
+            last_turn = conn.execute(
+                "SELECT timestamp FROM turns ORDER BY id DESC LIMIT 1").fetchone()
+        except sqlite3.OperationalError:
+            turns_today = unconsumed_today = 0
+            last_turn = None
+    finally:
+        conn.close()
+    # 0.1.4：语义检索后端状态（只读；缺依赖/未配置都归一化为状态字段，不抛错）
+    try:
+        from . import embed as _embed
+        embed_info = _embed.status(db_path=db_path)
+    except Exception as e:  # noqa: BLE001 —— 状态读取失败不能拖垮 status 命令
+        embed_info = {"backend": "stub", "error": f"{type(e).__name__}: {e}"}
+    return {
+        "schema_version": int(meta.get("schema_version", 0) or 0),
+        "index_tf_pending": int(meta.get("index_tf_pending", 0) or 0),
+        "last_daily": meta.get("last_daily"),
+        "pending_notice": (json.loads(meta["pending_notice"])
+                           if meta.get("pending_notice") else None),
+        "counts": counts,
+        "turns_today": turns_today,
+        "unconsumed_today": unconsumed_today,
+        "last_turn_at": last_turn["timestamp"] if last_turn else None,
+        "db_path": str(db_path),
+        "embed": embed_info,
+    }
+
+
+def set_pending_notice(notice: dict | None, db_path=DEFAULT_DB) -> None:
+    """0.1.2：把「整理完成待注入的会话轻提示」落库（meta.pending_notice）。
+
+    旧实现只放在插件进程内存里，插件重启后自动整理的完成提示就丢了。
+    现在由 Python 侧随 daily 成功一起写入，turn 注入消费后清掉；不随快照导出。
+    """
+    conn = db.connect(db_path)
+    try:
+        if notice is None:
+            conn.execute("DELETE FROM meta WHERE key='pending_notice'")
+        else:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('pending_notice', ?)",
+                (json.dumps(notice, ensure_ascii=False),))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 # ----------------------------------------------------------------- 确定性身份事实
 # 对标 dsh-dafeiyu-life 的 fact_key 通道，批判性改造：
 # - 本地只做确定性取代 + 安全闸，零额外模型调用（学其"确定性底座"）；
@@ -343,23 +466,53 @@ def unset_fact(fact_key: str, db_path=DEFAULT_DB) -> dict:
 
 
 def rollback_fact(fact_key: str, db_path=DEFAULT_DB) -> dict:
-    """回滚到上一版事实（历史里最近一条 set 的 old_value；无更早版本则恢复为 unset）。"""
+    """回滚到上一版事实：以「当前生效值」为锚，撤销最近一次实际改动。
+
+    0.1.2：旧实现只找最近一条 action='set' 的 old_value——如果中间发生过
+    unset，会跳过 unset 回到更早的值，而不是回到「已被删除」的状态。
+    现在的口径：
+      - 当前事实生效（有值 V）：在历史里从新到旧找第一条 new_value 等于 V 的
+        实际改动（set/unset 都算），把状态恢复到那条改动的 old_value；
+      - 当前事实不存在：最近一次实际改动应当是 unset，恢复被它删掉的值。
+    每次回滚都写 fact_history（action='rollback'），所以可以继续回滚到更早版本。
+    """
     key = str(fact_key).strip()
     conn = db.connect(db_path)
     try:
         rows = [dict(r) for r in conn.execute(
             "SELECT * FROM fact_history WHERE fact_key=? ORDER BY id DESC",
             (key,)).fetchall()]
-        sets = [r for r in rows if r["action"] == "set"]
-        if not sets:
-            raise ValueError(f"事实 {key} 无 set 历史，无法回滚")
-        target = sets[0]["old_value"]
+        actual = [r for r in rows if r["action"] in ("set", "unset")]
+        cur = conn.execute("SELECT value FROM identity_facts WHERE fact_key=?",
+                           (key,)).fetchone()
+        current = cur["value"] if cur is not None else None
+        target: str | None = None
+        found = False
+        if current is not None:
+            # 当前有值：找最近一条把状态改成 current 的实际改动，恢复它的前态
+            for r in actual:
+                if r["action"] == "set" and r["new_value"] == current:
+                    target = r["old_value"]
+                    found = True
+                    break
+        else:
+            # 当前不存在：看最近一条历史。若它是 unset，恢复被删掉的值；
+            # 若它是把值删掉的 rollback，说明已经退到最早，不能再来回震荡。
+            if rows and rows[0]["action"] == "unset":
+                target = rows[0]["old_value"]
+                found = True
+            elif rows and rows[0]["action"] == "rollback" and rows[0]["new_value"] == "":
+                found = False
+        if not found:
+            raise ValueError(f"事实 {key} 没有可回滚的历史")
+        ts = _now_iso()
         if target is None:
+            # 恢复到「不存在」
             conn.execute("DELETE FROM identity_facts WHERE fact_key=?", (key,))
             conn.execute(
                 "INSERT INTO fact_history(fact_key, old_value, new_value, action, source, "
                 "created_at) VALUES (?,?,?,?,?,?)",
-                (key, sets[0]["new_value"], "", "rollback", "manual", _now_iso()))
+                (key, current, "", "rollback", "manual", ts))
             conn.commit()
             return {"fact_key": key, "rolled_back_to": None}
         _fact_gate(key, target)
@@ -369,11 +522,11 @@ def rollback_fact(fact_key: str, db_path=DEFAULT_DB) -> dict:
             "ON CONFLICT(fact_key) DO UPDATE SET value=excluded.value, "
             "confidence=excluded.confidence, source=excluded.source, superseded=0, "
             "updated_at=excluded.updated_at",
-            (key, target, 1.0, "rollback", _now_iso(), _now_iso()))
+            (key, target, 1.0, "rollback", ts, ts))
         conn.execute(
             "INSERT INTO fact_history(fact_key, old_value, new_value, action, source, "
             "created_at) VALUES (?,?,?,?,?,?)",
-            (key, sets[0]["new_value"], target, "rollback", "manual", _now_iso()))
+            (key, current, target, "rollback", "manual", ts))
         conn.commit()
     finally:
         conn.close()
@@ -860,34 +1013,53 @@ _IMPORT_HOOK_FIELDS = ("hook_type", "pattern", "hint", "action", "target_id",
 
 def export_snapshot(scope=None, out: str | None = None,
                     db_path=DEFAULT_DB) -> dict:
-    """导出快照：hooks（配置）/ tree（nodes+edges）/ params（当前参数）/
-    life（身份事实+目标树+牵挂+意图）。"""
+    """导出快照。
+
+    0.1.2：快照从「四类逻辑摘要」补全为「整库逻辑备份」——之前只含
+    hooks/tree/params/life 四类，缺 turns、affect_state、attention、
+    node_versions、node_events、growth_metrics、hook_trigger_log 等，
+    拿它恢复会丢历史与状态。现在按 scope 分组导出全部 24 张表：
+      - hooks  : hooks, hook_trigger_log
+      - tree   : nodes, edges, node_versions, node_events, node_conflicts,
+                 dream_candidates, attention_focus, attention_residue,
+                 recall_feedback
+      - params : params, param_history
+      - life   : identity_facts, fact_history, goals, care_threads, intents,
+                 proactive_outbox, reflections, growth_metrics
+      - history: turns, affect_state
+      - meta   : meta（运行态键在导入时按规则处理）
+    """
     if isinstance(scope, str):
         scope = (scope,)
-    scope = set(scope or ("hooks", "tree", "params", "life"))
-    snap: dict = {"version": 1, "exported_at": _now_iso()}
+    scope = set(scope or ("hooks", "tree", "params", "life", "history"))
+    snap: dict = {"version": 2, "exported_at": _now_iso()}
+    groups = {
+        "hooks": ("hooks", "hook_trigger_log"),
+        "tree": ("nodes", "edges", "node_versions", "node_events", "node_conflicts",
+                 "dream_candidates", "attention_focus", "attention_residue",
+                 "recall_feedback"),
+        "params": ("params", "param_history"),
+        "life": ("identity_facts", "fact_history", "goals", "care_threads", "intents",
+                 "proactive_outbox", "reflections", "growth_metrics"),
+        "history": ("turns", "affect_state"),
+    }
     conn = db.connect(db_path)
     try:
-        if "hooks" in scope:
-            snap["hooks"] = [dict(r) for r in conn.execute(
-                "SELECT * FROM hooks ORDER BY id").fetchall()]
-        if "tree" in scope:
-            snap["nodes"] = [dict(r) for r in conn.execute(
-                "SELECT * FROM nodes ORDER BY id").fetchall()]
-            snap["edges"] = [dict(r) for r in conn.execute(
-                "SELECT * FROM edges ORDER BY id").fetchall()]
+        for group, tables in groups.items():
+            if group not in scope:
+                continue
+            for table in tables:
+                try:
+                    snap[table] = [dict(r) for r in conn.execute(
+                        f"SELECT * FROM {table} ORDER BY rowid").fetchall()]
+                except sqlite3.OperationalError:
+                    snap[table] = []  # 老库缺表：导出空列表，不阻断
         if "params" in scope:
             snap["params"] = {r["key"]: r["value"] for r in conn.execute(
-                "SELECT * FROM params").fetchall()}
-        if "life" in scope:
-            snap["identity_facts"] = [dict(r) for r in conn.execute(
-                "SELECT * FROM identity_facts ORDER BY id").fetchall()]
-            snap["goals"] = [dict(r) for r in conn.execute(
-                "SELECT * FROM goals ORDER BY id").fetchall()]
-            snap["care_threads"] = [dict(r) for r in conn.execute(
-                "SELECT * FROM care_threads ORDER BY id").fetchall()]
-            snap["intents"] = [dict(r) for r in conn.execute(
-                "SELECT * FROM intents ORDER BY id").fetchall()]
+                "SELECT * FROM params ORDER BY key").fetchall()}
+        # meta 始终导出（很小）；导入时按运行态键规则合并
+        snap["meta"] = {r["key"]: r["value"] for r in conn.execute(
+            "SELECT * FROM meta ORDER BY key").fetchall()}
     finally:
         conn.close()
     if out:
@@ -896,16 +1068,95 @@ def export_snapshot(scope=None, out: str | None = None,
     return snap
 
 
+def _pre_import_backup(db_path) -> str:
+    """0.1.4：replace 前把当前库整库导出到 <db目录>/backups/snapshot-pre-import-<ts>.json。
+    写不出来（磁盘/权限）就抛错，由 import_snapshot 中止 replace——fail-closed。"""
+    from pathlib import Path
+    base = Path(str(db_path)).resolve().parent / "backups"
+    base.mkdir(parents=True, exist_ok=True)
+    out = base / f"snapshot-pre-import-{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    export_snapshot(out=str(out), db_path=db_path)
+    if not out.exists() or out.stat().st_size == 0:
+        raise OSError(f"备份文件未写出: {out}")
+    return str(out)
+
+
 def import_snapshot(path: str, mode: str = "merge",
-                    db_path=DEFAULT_DB) -> dict:
-    """导入快照：merge 追加（id 重映射）；replace 按范围清空后导入。"""
+                    db_path=DEFAULT_DB, yes: bool = False,
+                    dry_run: bool = False) -> dict:
+    """导入快照：merge 追加（id 重映射，可重复导入不翻倍）；replace 按范围清空后导入。
+
+    0.1.4 安全闸（CLI 层，见 __main__.py 的 --yes / --dry-run）：
+    - replace 必须显式 yes=True，或在交互终端里输入 YES 确认；非交互环境缺 --yes 直接拒绝。
+    - replace 清表之前自动把当前库备份为 snapshot-pre-import-<时间戳>.json；备份失败中止
+      （fail-closed），返回值带 pre_import_backup 路径。
+    - dry_run=True 只读快照并回报 would_import / would_clear，不做任何写操作。
+
+    0.1.2 防重：merge 模式对每一行（去掉自增 id 后）算内容指纹，记进
+    import_dedup(table_name, row_hash, new_id)。同一快照或包含相同行的快照
+    再次 merge 时，已有指纹的行直接跳过，不再插入；replace 会清空
+    import_dedup（整库按快照替换，之后重新记账）。"""
     if mode not in ("merge", "replace"):
         raise ValueError("mode 必须是 merge/replace")
     with open(path, encoding="utf-8") as f:
         snap = json.load(f)
+    if not isinstance(snap, dict) or "nodes" not in snap:
+        raise ValueError("快照文件格式不对（缺少 nodes 分区）")
+    # 0.1.4：replace 会清空的表（与下面 DELETE 分支保持一致；供 dry-run 与确认提示用）
+    replace_clear = ("node_versions", "node_events", "node_conflicts",
+                     "dream_candidates", "attention_focus", "attention_residue",
+                     "edges", "nodes", "hook_trigger_log", "hooks",
+                     "param_history", "params", "intents", "care_threads", "goals",
+                     "fact_history", "identity_facts", "turns", "affect_state",
+                     "reflections", "growth_metrics", "proactive_outbox",
+                     "recall_feedback", "import_dedup")
+    if dry_run:
+        counts = {}
+        for k, v in snap.items():
+            if k in ("version", "exported_at", "meta"):
+                continue
+            counts[k] = len(v) if isinstance(v, (list, dict)) else 0
+        return {"mode": mode, "dry_run": True, "would_import": counts,
+                "would_clear": list(replace_clear) if mode == "replace" else [],
+                "pre_import_backup": None}
+    pre_backup = None
+    if mode == "replace":
+        if not yes:
+            import sys as _sys
+            if not _sys.stdin.isatty():
+                raise ValueError(
+                    "replace 会清空 20+ 张表且不可逆：请显式加 --yes，或在交互终端里输入 YES 确认")
+            ans = input(
+                f"⚠ replace 会清空 {len(replace_clear)} 张表且不可逆，并先自动备份当前库。输入 YES 继续: ")
+            if ans.strip().upper() != "YES":
+                raise ValueError("已取消 replace（未做任何修改）")
+        try:
+            pre_backup = _pre_import_backup(db_path)
+        except Exception as e:  # noqa: BLE001 —— 备份失败必须中止，不能继续清表
+            raise ValueError(
+                f"pre-import 备份失败，已中止 replace（未清空任何表）: {type(e).__name__}: {e}") from e
+
+    def _row_hash(table: str, row: dict) -> str:
+        payload = json.dumps({k: v for k, v in row.items() if k != "id"},
+                             ensure_ascii=False, sort_keys=True, default=str)
+        return hashlib.sha256((table + "\x00" + payload).encode("utf-8")).hexdigest()[:40]
+
+    def _seen(table: str, row: dict) -> bool:
+        h = _row_hash(table, row)
+        return conn.execute(
+            "SELECT 1 FROM import_dedup WHERE table_name=? AND row_hash=?",
+            (table, h)).fetchone() is not None
+
+    def _mark(table: str, row: dict, new_id) -> None:
+        conn.execute(
+            "INSERT OR IGNORE INTO import_dedup(table_name, row_hash, new_id, created_at) "
+            "VALUES (?,?,?,?)",
+            (table, _row_hash(table, row), new_id, _now_iso()))
+
     conn = db.connect(db_path)
     try:
         if mode == "replace":
+            conn.execute("DELETE FROM import_dedup")
             if "nodes" in snap:
                 for t in ("node_versions", "node_events", "node_conflicts",
                           "dream_candidates", "attention_focus", "attention_residue",
@@ -921,16 +1172,53 @@ def import_snapshot(path: str, mode: str = "merge",
                 for t in ("intents", "care_threads", "goals", "fact_history",
                           "identity_facts"):
                     conn.execute(f"DELETE FROM {t}")
+            # 0.1.2：v2 快照新增分区，replace 时同样先清空（旧快照没带这些键则不动）
+            if "turns" in snap:
+                conn.execute("DELETE FROM turns")
+            if "affect_state" in snap:
+                conn.execute("DELETE FROM affect_state")
+            if "reflections" in snap:
+                conn.execute("DELETE FROM reflections")
+            if "growth_metrics" in snap:
+                conn.execute("DELETE FROM growth_metrics")
+            if "proactive_outbox" in snap:
+                conn.execute("DELETE FROM proactive_outbox")
+            if "recall_feedback" in snap:
+                conn.execute("DELETE FROM recall_feedback")
+            if "hook_trigger_log" in snap:
+                conn.execute("DELETE FROM hook_trigger_log")
 
         stats = {"nodes": 0, "edges": 0, "hooks": 0, "params": 0, "mode": mode}
+        stats["pre_import_backup"] = pre_backup
+        stats["skipped"] = 0
         node_map: dict[int, int] = {}
         ncols = ",".join(_IMPORT_NODE_FIELDS)
         nph = ",".join("?" * len(_IMPORT_NODE_FIELDS))
         for n in snap.get("nodes", []):
+            # merge 模式：同内容节点已导入过 → 不重复插入，沿用其 id 做映射。
+            # 指纹先按原样（不含 id）算并查；查不到再按「去掉 created_at 的宽松
+            # 指纹」查一次——同一快照第二次导入时原指纹必然命中，所以这里的
+            # 宽松匹配只用于同内容节点在两次导出间 created_at 不同等边缘情况。
+            if mode == "merge":
+                prev = conn.execute(
+                    "SELECT new_id FROM import_dedup WHERE table_name='nodes' AND row_hash=?",
+                    (_row_hash("nodes", n),)).fetchone()
+                if prev is None or prev["new_id"] is None:
+                    loose = {k: v for k, v in n.items() if k not in ("id", "created_at")}
+                    prev = conn.execute(
+                        "SELECT new_id FROM import_dedup WHERE table_name='nodes' AND row_hash=?",
+                        (_row_hash("nodes", loose),)).fetchone()
+                if prev is not None and prev["new_id"] is not None:
+                    node_map[int(n["id"])] = int(prev["new_id"])
+                    stats["skipped"] += 1
+                    continue
             cur = conn.execute(
                 f"INSERT INTO nodes({ncols}) VALUES ({nph})",
                 [n.get(f) for f in _IMPORT_NODE_FIELDS])
             node_map[int(n["id"])] = cur.lastrowid
+            _mark("nodes", n, cur.lastrowid)
+            # 宽松指纹也记一条，供之后跨版本导出的同内容节点去重
+            _mark("nodes", {k: v for k, v in n.items() if k not in ("id", "created_at")}, cur.lastrowid)
             stats["nodes"] += 1
 
         ecols = ",".join(_IMPORT_EDGE_FIELDS)
@@ -940,8 +1228,14 @@ def import_snapshot(path: str, mode: str = "merge",
             tgt = node_map.get(int(e["target_id"]))
             if src is None or tgt is None:
                 continue
+            # 指纹按重映射后的值算：同一对节点第二次导入时能撞上
+            e_hash_row = {**e, "source_id": src, "target_id": tgt}
+            if mode == "merge" and _seen("edges", e_hash_row):
+                stats["skipped"] += 1
+                continue
             conn.execute(f"INSERT INTO edges({ecols}) VALUES ({eph})",
                          [src, tgt] + [e.get(f) for f in _IMPORT_EDGE_FIELDS[2:]])
+            _mark("edges", e_hash_row, None)
             stats["edges"] += 1
 
         hook_map: dict[int, int] = {}
@@ -954,8 +1248,13 @@ def import_snapshot(path: str, mode: str = "merge",
                 vals[_IMPORT_HOOK_FIELDS.index("target_id")] = \
                     node_map.get(int(h["target_id"]))
             vals[_IMPORT_HOOK_FIELDS.index("parent_id")] = None
+            h_map = dict(zip(_IMPORT_HOOK_FIELDS, vals))
+            if mode == "merge" and _seen("hooks", h_map):
+                stats["skipped"] += 1
+                continue
             cur = conn.execute(f"INSERT INTO hooks({hcols}) VALUES ({hph})", vals)
             hook_map[int(h["id"])] = cur.lastrowid
+            _mark("hooks", h_map, cur.lastrowid)
             stats["hooks"] += 1
         for h in hooks_data:  # 二阶段：补 parent_id（反射树）
             if h.get("parent_id") is not None:
@@ -983,12 +1282,19 @@ def import_snapshot(path: str, mode: str = "merge",
         # ---- life 作用域：目标树（id 重映射）→ 事实 → 牵挂 → 意图 ----
         goal_map: dict[int, int] = {}
         for g in snap.get("goals", []):
+            g_map = {"content": g.get("content"), "drive_level": g.get("drive_level"),
+                     "status": g.get("status"), "created_at": g.get("created_at"),
+                     "updated_at": g.get("updated_at")}
+            if mode == "merge" and _seen("goals", g_map):
+                stats["skipped"] += 1
+                continue
             cur = conn.execute(
                 "INSERT INTO goals(content, drive_level, status, parent_id, created_at, "
                 "updated_at) VALUES (?,?,?,?,?,?)",
                 (g.get("content"), g.get("drive_level"), g.get("status"),
                  None, g.get("created_at"), g.get("updated_at")))
             goal_map[int(g["id"])] = cur.lastrowid
+            _mark("goals", g_map, cur.lastrowid)
         for g in snap.get("goals", []):
             if g.get("parent_id") is not None:
                 new_parent = goal_map.get(int(g["parent_id"]))
@@ -1005,6 +1311,13 @@ def import_snapshot(path: str, mode: str = "merge",
                  "import", f.get("created_at") or _now_iso(),
                  f.get("updated_at") or _now_iso()))
         for c in snap.get("care_threads", []):
+            c_map = {"topic": c.get("topic"), "kind": c.get("kind", "general"),
+                     "salience": c.get("salience", 0.5), "expires_at": c.get("expires_at"),
+                     "prompt_count": c.get("prompt_count", 0), "status": c.get("status", "active"),
+                     "created_at": c.get("created_at"), "resolved_at": c.get("resolved_at")}
+            if mode == "merge" and _seen("care_threads", c_map):
+                stats["skipped"] += 1
+                continue
             conn.execute(
                 "INSERT INTO care_threads(topic, kind, salience, expires_at, "
                 "prompt_count, status, goal_id, created_at, resolved_at) "
@@ -1013,6 +1326,7 @@ def import_snapshot(path: str, mode: str = "merge",
                  c.get("expires_at"), c.get("prompt_count", 0), c.get("status", "active"),
                  goal_map.get(int(c["goal_id"])) if c.get("goal_id") is not None else None,
                  c.get("created_at"), c.get("resolved_at")))
+            _mark("care_threads", c_map, None)
         for it in snap.get("intents", []):
             ref_ids = it.get("ref_node_ids")
             if isinstance(ref_ids, str):
@@ -1022,6 +1336,13 @@ def import_snapshot(path: str, mode: str = "merge",
                     ref_ids = []
             remapped = [node_map.get(int(x)) for x in (ref_ids or [])
                         if node_map.get(int(x)) is not None] if isinstance(ref_ids, list) else []
+            it_map = {"kind": it.get("kind"), "content": it.get("content"),
+                      "source": it.get("source"), "priority": it.get("priority", 0.5),
+                      "status": it.get("status", "pending"), "created_at": it.get("created_at"),
+                      "injected_at": it.get("injected_at")}
+            if mode == "merge" and _seen("intents", it_map):
+                stats["skipped"] += 1
+                continue
             conn.execute(
                 "INSERT INTO intents(kind, content, source, priority, status, ref_goal_id, "
                 "ref_node_ids, created_at, injected_at) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -1029,19 +1350,110 @@ def import_snapshot(path: str, mode: str = "merge",
                  it.get("priority", 0.5), it.get("status", "pending"),
                  goal_map.get(int(it["ref_goal_id"])) if it.get("ref_goal_id") is not None else None,
                  json.dumps(remapped), it.get("created_at"), it.get("injected_at")))
+            _mark("intents", it_map, None)
         stats["goals"] = len(snap.get("goals", []))
         stats["facts"] = len(snap.get("identity_facts", []))
         stats["care"] = len(snap.get("care_threads", []))
         stats["intents"] = len(snap.get("intents", []))
+        # ---- 0.1.2：完整快照新增分区（v2）----
+        # 下面这些表旧快照里没有：缺省时按空列表处理，老快照依然可导入。
+        # 新自增 id；merge 模式下用内容指纹去重（已导入过的行跳过），replace 已清空。
+        # 只有真正插入成功才计数；唯一键冲突（如 growth_metrics.day）不算新增。
+        def _insert_rows(table: str, rows, remap: dict | None = None) -> int:
+            cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+            count = 0
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                use = {k: v for k, v in row.items() if k in cols and k != "id"}
+                if remap:
+                    for k, fn in remap.items():
+                        if k in use and use[k] is not None:
+                            use[k] = fn(use[k])
+                if not use:
+                    continue
+                if mode == "merge" and _seen(table, use):
+                    stats["skipped"] += 1
+                    continue
+                keys = list(use.keys())
+                try:
+                    cur = conn.execute(
+                        f"INSERT OR IGNORE INTO {table}({','.join(keys)}) "
+                        f"VALUES ({','.join('?' * len(keys))})",
+                        [use[k] for k in keys])
+                    if cur.rowcount > 0:
+                        count += 1
+                        _mark(table, use, cur.lastrowid)
+                    else:
+                        stats["skipped"] += 1
+                except sqlite3.Error:
+                    continue
+            return count
+
+        stats["turns"] = _insert_rows("turns", snap.get("turns"))
+        stats["affect_state"] = _insert_rows("affect_state", snap.get("affect_state"))
+        stats["node_versions"] = _insert_rows("node_versions", snap.get("node_versions"),
+                                              {"node_id": lambda x: node_map.get(int(x), int(x))})
+        stats["node_events"] = _insert_rows("node_events", snap.get("node_events"),
+                                            {"node_id": lambda x: node_map.get(int(x), int(x))})
+        stats["node_conflicts"] = _insert_rows("node_conflicts", snap.get("node_conflicts"),
+                                               {"node_a": lambda x: node_map.get(int(x), int(x)),
+                                                "node_b": lambda x: node_map.get(int(x), int(x)),
+                                                "loser_id": lambda x: node_map.get(int(x))})
+        stats["dream_candidates"] = _insert_rows("dream_candidates", snap.get("dream_candidates"))
+        stats["hook_trigger_log"] = _insert_rows("hook_trigger_log", snap.get("hook_trigger_log"),
+                                                 {"hook_id": lambda x: hook_map.get(int(x), int(x))})
+        stats["attention_focus"] = _insert_rows("attention_focus", snap.get("attention_focus"),
+                                                {"node_id": lambda x: node_map.get(int(x), int(x))})
+        stats["attention_residue"] = _insert_rows("attention_residue", snap.get("attention_residue"),
+                                                  {"node_id": lambda x: node_map.get(int(x), int(x))})
+        stats["reflections"] = _insert_rows("reflections", snap.get("reflections"))
+        stats["growth_metrics"] = _insert_rows("growth_metrics", snap.get("growth_metrics"))
+        stats["fact_history"] = _insert_rows("fact_history", snap.get("fact_history"))
+        stats["param_history"] = _insert_rows("param_history", snap.get("param_history"))
+        stats["proactive_outbox"] = _insert_rows("proactive_outbox", snap.get("proactive_outbox"),
+                                                 {"goal_id": lambda x: goal_map.get(int(x), int(x)),
+                                                  "care_id": lambda x: x})
+        stats["recall_feedback"] = _insert_rows("recall_feedback", snap.get("recall_feedback"),
+                                                {"node_id": lambda x: node_map.get(int(x), int(x))})
+        # meta 里的 daily_checkpoint 引用旧库的 turn id，导入后必然失效，清掉。
+        conn.execute("DELETE FROM meta WHERE key='daily_checkpoint'")
+        # 0.1.2：meta 合并。导出时把 meta 整表带出，但导入时不能原样覆盖：
+        #  - replace：以快照为准，恢复除运行态/派生键以外的所有键（含 last_daily，
+        #    这样恢复快照后不会因 last_daily 丢失而被定时触发器误判为「今天没整理」）；
+        #  - merge：本地已有键保留，快照里本地没有的键补进来（不覆盖本机状态）。
+        # 始终排除：schema_version（由本机迁移管理）、index_tf_pending / bm25_corpus_stats
+        # （由本机索引派生，已随导入后的 rebuild_index 重置）、daily_checkpoint（已清）。
+        _META_SKIP = {"schema_version", "index_tf_pending", "bm25_corpus_stats", "daily_checkpoint"}
+        snap_meta = snap.get("meta") or {}
+        if isinstance(snap_meta, dict):
+            for mk, mv in snap_meta.items():
+                if mk in _META_SKIP or not isinstance(mk, str):
+                    continue
+                if mode == "replace":
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES(?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (mk, str(mv)))
+                else:
+                    conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)",
+                                 (mk, str(mv)))
+            stats["meta"] = len([k for k in snap_meta if k not in _META_SKIP])
         conn.commit()
     finally:
         conn.close()
+    # 收尾：重建倒排索引（node_index 是 nodes 的派生表）。
+    # - merge：新导入的节点此前缺索引行，在下一次 daily 前检索不到，这里补齐；
+    # - replace：旧索引行随旧节点一起作废，这里按新节点全量重建（连清带建）。
+    # 必须在 conn 关闭后另开连接执行（rebuild 会整表 DELETE）。
+    from . import memory as _memory
+    _memory.rebuild_index(db_path=db_path)
     return stats
 
 
 # ------------------------------------------------------------------- 动机引擎
-HIGH_DRIVE = 0.8            # pulse 触发阈值（与 affect 侧一致）
-PULSE_RESET_DRIVE = 0.6     # 发出开场白后目标驱动力回落值（防连发）
+HIGH_DRIVE = consts.HIGH_DRIVE            # pulse 触发阈值（与 affect 侧共用一个常量）
+PULSE_RESET_DRIVE = consts.PULSE_RESET_DRIVE  # 发出开场白后目标驱动力回落值（防连发）
 
 
 def list_goals(status: str | None = None, db_path=DEFAULT_DB) -> list[dict]:
@@ -1097,8 +1509,30 @@ def pulse(db_path=DEFAULT_DB, now: datetime | None = None) -> dict:
             last_turn = conn.execute(
                 "SELECT timestamp FROM turns ORDER BY id DESC LIMIT 1").fetchone()
             lt = _parse_ts(last_turn["timestamp"]) if last_turn else None
+            # 0.1.2：write 回写是 turn-stopping 之后异步执行的，慢时 turns 表里还没有
+            # 最近一条；插件在 pre-step/assistant-stream 同步记录活动时间到活动文件，
+            # 门控取两者里更近的那个。
+            try:
+                import os as _os
+                act_file = _os.environ.get("MEMAGENT_PULSE_ACTIVITY_FILE", "")
+                if act_file:
+                    from pathlib import Path as _Path
+                    act = json.loads(_Path(act_file).read_text(encoding="utf-8"))
+                    at = _parse_ts(act.get("at")) if isinstance(act, dict) else None
+                    if at is not None and (lt is None or at > lt):
+                        lt = at
+            except (OSError, ValueError, TypeError):
+                pass
             if lt is not None and (now - lt) < timedelta(minutes=gate_m):
                 return _silent("recent_conversation")
+
+        # 说明（0.1.2 修复）：这里曾有一道「用户此刻忙/情绪差」门控，读取最新一条
+        # affect_state 来拦主动开口。但 affect_state 只在用户每轮说话时更新，是一条
+        # 静态的「最近一次对话情绪」快照：等走到这里时早已通过「近 N 分钟没聊过」的
+        # 门控，读到的必然是几十分钟前的旧情绪；一次兴奋或低落的对话会把之后所有
+        # pulse 无限期拦下，恰好压制了最该主动开口的场景。插件也不上报真实的忙碌
+        # 状态，没有可靠信号可用，所以整道门控已移除——「刚聊过不打扰」由门控 2
+        # 负责，主动开口是否合适由静默时段/每日上限/最小间隔/选题决定。
 
         # ---- 门控 3：每日上限 / 最小间隔 ----
         day = now.strftime("%Y-%m-%d")
@@ -1205,24 +1639,40 @@ def pulse(db_path=DEFAULT_DB, now: datetime | None = None) -> dict:
             if dup is not None:
                 return _silent("dedup")
         cur = conn.execute(
-            "INSERT INTO proactive_outbox(content, goal_id, status, content_hash, "
-            "created_at) VALUES (?,?,'pending',?,?)",
-            (opener, goal_id, opener_hash, ts))
+            "INSERT INTO proactive_outbox(content, goal_id, care_id, status, content_hash, "
+            "created_at) VALUES (?,?,?,'pending',?,?)",
+            (opener, goal_id, care_id, opener_hash, ts))
         outbox_id = cur.lastrowid
+        # 0.1.2：把「被改动前的原值」快照下来，唤醒失败时 retry_outbox 据此回滚。
+        rollback: dict = {}
         if target_goal is not None:
+            rollback["goal"] = {"id": target_goal["id"],
+                                "drive_level": float(target_goal["drive_level"]),
+                                "updated_at": target_goal.get("updated_at")}
             conn.execute("UPDATE goals SET drive_level=?, updated_at=? WHERE id=?",
                          (PULSE_RESET_DRIVE, ts, target_goal["id"]))
         if target_care is not None:
+            rollback["care"] = {"id": target_care["id"],
+                                "prompt_count": int(target_care["prompt_count"]),
+                                "ignored_count": int(target_care.get("ignored_count") or 0),
+                                "status": target_care.get("status", "active"),
+                                "resolved_at": target_care.get("resolved_at")}
             new_count = int(target_care["prompt_count"]) + 1
-            if new_count >= 3:
-                # 对标 care_threads 上限 3：提醒 3 次后落地/放下
+            ignored = int(target_care.get("ignored_count") or 0)
+            # 0.1.2：不再无条件提醒到 3 次就 resolved。被无视得越多，越早放下：
+            # ignored_count ≥ 2（已连续两次没回应）时，本次提醒后即落地，不再硬提醒。
+            if new_count >= 3 or ignored >= 2:
                 conn.execute(
-                    "UPDATE care_threads SET prompt_count=?, status='resolved', "
-                    "resolved_at=? WHERE id=?",
-                    (new_count, ts, target_care["id"]))
+                    "UPDATE care_threads SET prompt_count=?, ignored_count=?, "
+                    "status='resolved', resolved_at=? WHERE id=?",
+                    (new_count, ignored + 1, ts, target_care["id"]))
             else:
-                conn.execute("UPDATE care_threads SET prompt_count=? WHERE id=?",
-                             (new_count, target_care["id"]))
+                conn.execute(
+                    "UPDATE care_threads SET prompt_count=?, ignored_count=? WHERE id=?",
+                    (new_count, ignored + 1, target_care["id"]))
+        if rollback:
+            conn.execute("UPDATE proactive_outbox SET rollback_json=? WHERE id=?",
+                         (json.dumps(rollback, ensure_ascii=False), outbox_id))
         conn.commit()
     finally:
         conn.close()
@@ -1233,7 +1683,12 @@ def pulse(db_path=DEFAULT_DB, now: datetime | None = None) -> dict:
 
 
 def fetch_outbox(db_path=DEFAULT_DB) -> dict:
-    """DSH 轮询：取最早一条 pending 开场白并标记 sent；无则返回 empty。"""
+    """DSH 轮询：取最早一条 pending 开场白并标记 sent；无则返回 empty。
+
+    注意：标记 sent 发生在返回之前——调用方（插件 index.js）若唤醒失败，
+    必须调用 retry_outbox(id) 把它放回 pending（0.1.2 接线），否则这条开场白
+    会永久丢失（已 sent 不会再被取）。
+    """
     conn = db.connect(db_path)
     try:
         row = conn.execute(
@@ -1243,10 +1698,183 @@ def fetch_outbox(db_path=DEFAULT_DB) -> dict:
             return {"status": "empty"}
         conn.execute("UPDATE proactive_outbox SET status='sent' WHERE id=?", (row["id"],))
         conn.commit()
+        # 0.1.3：带出牵挂话题——插件用它做「开场白是否被接住」的闭环判定。
+        topic = None
+        care_id = row["care_id"] if "care_id" in row.keys() else None
+        if care_id is not None:
+            crow = conn.execute("SELECT topic FROM care_threads WHERE id=?",
+                                (care_id,)).fetchone()
+            topic = crow["topic"] if crow is not None else None
         return {"id": row["id"], "content": row["content"],
-                "goal_id": row["goal_id"], "status": "sent"}
+                "goal_id": row["goal_id"], "care_id": care_id,
+                "care_topic": topic, "status": "sent"}
     finally:
         conn.close()
+
+
+def retry_outbox(outbox_id: int, db_path=DEFAULT_DB) -> dict:
+    """0.1.2：唤醒失败补偿——把已标记 sent 的开场白放回 pending，下次轮询重新取走。
+
+    0.1.2：同时回滚 pulse 在发出这条开场白时改动的计数：
+      - care_threads.prompt_count / status / resolved_at → 原值
+      - goals.drive_level / updated_at → 原值
+    回滚只做一次（rolled_back 标记），不会把后来别的 pulse 的改动覆盖掉。
+    返回 {"id", "requeued", "rollback": {...} | None}。
+    """
+    conn = db.connect(db_path)
+    try:
+        cur = conn.execute(
+            "UPDATE proactive_outbox SET status='pending' WHERE id=? AND status='sent'",
+            (int(outbox_id),))
+        requeued = cur.rowcount
+        rollback_report = None
+        if requeued > 0:
+            row = conn.execute(
+                "SELECT rollback_json, rolled_back FROM proactive_outbox WHERE id=?",
+                (int(outbox_id),)).fetchone()
+            snapshot = None
+            if row is not None and not int(row["rolled_back"] or 0):
+                try:
+                    snapshot = json.loads(row["rollback_json"] or "null")
+                except (ValueError, TypeError):
+                    snapshot = None
+            if isinstance(snapshot, dict):
+                report = {"error": None}
+                try:
+                    goal = snapshot.get("goal")
+                    if isinstance(goal, dict) and goal.get("id") is not None:
+                        conn.execute(
+                            "UPDATE goals SET drive_level=?, updated_at=? WHERE id=?",
+                            (float(goal.get("drive_level", 0.5)),
+                             goal.get("updated_at"), goal["id"]))
+                        report["goal_restored"] = goal["id"]
+                    care = snapshot.get("care")
+                    if isinstance(care, dict) and care.get("id") is not None:
+                        conn.execute(
+                            "UPDATE care_threads SET prompt_count=?, ignored_count=?, "
+                            "status=?, resolved_at=? "
+                            "WHERE id=?",
+                            (int(care.get("prompt_count", 0)),
+                             int(care.get("ignored_count", 0)),
+                             care.get("status", "active"), care.get("resolved_at"),
+                             care["id"]))
+                        report["care_restored"] = care["id"]
+                    conn.execute(
+                        "UPDATE proactive_outbox SET rolled_back=1 WHERE id=?",
+                        (int(outbox_id),))
+                except Exception as e:  # noqa: BLE001 —— 回滚失败保留错误信息
+                    report["error"] = f"{type(e).__name__}: {e}"
+                rollback_report = report
+        conn.commit()
+        return {"id": int(outbox_id), "requeued": requeued, "rollback": rollback_report}
+    finally:
+        conn.close()
+
+
+def decay_ignored_cares(db_path=DEFAULT_DB, max_ignored: int = 2) -> list[int]:
+    """0.1.2：被无视的牵挂逐步降权（daily 调用）。
+
+    ignored_count 在每次 pulse 发出牵挂开场白时 +1；若用户之后回应了（daily 的
+    care_sweep 命中话题，或手动 care resolve），牵挂就 resolved。所以一个仍
+    active、ignored_count ≥ max_ignored 的牵挂，说明连续多次开口都没被接住。
+    对它按 0.7 衰减 salience（下限 0.05），让它不再够格触发主动开口
+    （pulse 选题要求 salience ≥ 0.7），而不是硬提醒到 3 次才放下。
+    返回被降权的 care id 列表。"""
+    conn = db.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT id, salience, ignored_count FROM care_threads "
+            "WHERE status='active' AND ignored_count >= ?", (int(max_ignored),)).fetchall()
+        decayed = []
+        for r in rows:
+            new_s = max(0.05, round(float(r["salience"] or 0.5) * 0.7, 4))
+            if new_s >= float(r["salience"] or 0.5):
+                continue
+            conn.execute("UPDATE care_threads SET salience=? WHERE id=?", (new_s, r["id"]))
+            decayed.append(r["id"])
+        conn.commit()
+        return decayed
+    finally:
+        conn.close()
+
+
+def check_care_response(text: str, care_id: int | None = None,
+                        db_path=DEFAULT_DB) -> dict:
+    """0.1.3：主动开口闭环——判断用户刚说的话是否接住了某条牵挂。
+
+    此前「是否被回应」只能等 daily 的 care_sweep 用词面相似度撞，用户换了
+    说法回应就永远算「被无视」。现在插件在主动开口后的第一条真实用户消息上
+    调这里：
+      - 规则优先：话题与用户话语词面相似 ≥0.5 → 接住（与 care_sweep 同口径）；
+      - 词面不中：便宜模型判一次（空/失败 → 未接住，保守）；
+      - 接住 → resolved（落地），返回被落地的 care id。
+    care_id 给定时只查那一条（插件按 outbox.care_id 定向）；否则查全部 active。
+    """
+    text = str(text or "").strip()
+    if not text:
+        return {"resolved": [], "checked": 0}
+    conn = db.connect(db_path)
+    try:
+        if care_id is not None:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM care_threads WHERE id=? AND status='active'",
+                (int(care_id),)).fetchall()]
+        else:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM care_threads WHERE status='active'").fetchall()]
+    finally:
+        conn.close()
+    if not rows:
+        return {"resolved": [], "checked": 0}
+
+    from . import memory as _memory
+    resolved: list[int] = []
+    uncertain: list[dict] = []
+    for c in rows:
+        topic = str(c.get("topic") or "").strip()
+        if topic and _memory.similarity(topic, text) >= 0.5:
+            resolved.append(c["id"])
+        elif topic:
+            uncertain.append(c)
+
+    if uncertain:
+        listing = "\n".join(f"[{c['id']}] {c['topic']}" for c in uncertain)
+        prompt = ("用户刚说了下面这句话。此前助手惦记着这些事（编号列出）。"
+                  "判断用户的话是否回应/提到了其中哪些（换了说法也算，完全没提不算）。\n"
+                  "只输出 JSON 数组：被回应的编号，如 [3]；一个都没有就输出 []。\n"
+                  f"惦记的事：\n{listing}\n用户的话：{text}")
+        try:
+            raw = llm.cheap_call(prompt).strip()
+        except llm.LLMError:
+            raw = ""
+        if raw:
+            start, end = raw.find("["), raw.rfind("]")
+            if start != -1 and end > start:
+                try:
+                    ids = json.loads(raw[start:end + 1])
+                except ValueError:
+                    ids = []
+                valid = {c["id"] for c in uncertain}
+                for x in ids if isinstance(ids, list) else []:
+                    try:
+                        cid = int(x)
+                    except (TypeError, ValueError):
+                        continue
+                    if cid in valid and cid not in resolved:
+                        resolved.append(cid)
+
+    if resolved:
+        ts = _now_iso()
+        conn = db.connect(db_path)
+        try:
+            ph = ",".join("?" * len(resolved))
+            conn.execute(
+                f"UPDATE care_threads SET status='resolved', resolved_at=? "
+                f"WHERE id IN ({ph}) AND status='active'", [ts] + resolved)
+            conn.commit()
+        finally:
+            conn.close()
+    return {"resolved": resolved, "checked": len(rows)}
 
 
 # ------------------------------------------------------------------- 内省 / 生长

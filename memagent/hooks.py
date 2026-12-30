@@ -351,6 +351,8 @@ def judge_temp_intent_keep(hook_id: int, context: str | list[str] | None = None,
     )
     try:
         ans = llm.cheap_call(prompt).strip().upper()
+    except llm.BudgetExceeded:
+        raise  # 0.1.2：daily 墙钟预算耗尽必须让 run_daily 失败，不能静默降级
     except llm.LLMError:
         return True
     if not ans:
