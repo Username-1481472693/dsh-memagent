@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from datetime import datetime, timedelta
@@ -59,6 +60,11 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdin, "reconfigure"):
+    try:
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    except (ValueError, OSError):
+        pass
 
 
 def _dump(obj) -> str:
@@ -142,6 +148,8 @@ def main(argv=None) -> int:
 
     # ---- 只读状态（插件页状态概览 / 整理触发器）----
     sp("status")
+    # 0.1.4：常驻 worker（插件 runner.js 用；stdin/stdout JSON lines，见 _serve）
+    sp("serve")
 
     dly = sp("daily")
     dly.add_argument("--no-dream", action="store_true", dest="no_dream")
@@ -606,6 +614,8 @@ def _dispatch(args, dbp) -> int:
         db.init_db(dbp)  # 幂等
         from . import embed as _embed
         _out(_embed.reembed(db_path=dbp, limit=args.limit))
+    elif args.cmd == "serve":
+        return _serve(dbp)
     elif args.cmd == "fact":
         if args.fact_cmd == "list":
             _out(system.list_facts(db_path=dbp))
@@ -650,6 +660,72 @@ def _dispatch(args, dbp) -> int:
     else:
         _out({"error": f"unknown command: {args.cmd}"})
         return 1
+    return 0
+
+
+def _serve(dbp: str) -> int:
+    """常驻 worker（0.1.4）：stdin 每行一个 JSON 请求，stdout 每行一个 JSON 响应。
+
+    请求：{"id": 1, "cmd": "status", "args": [...], "env": {"MEMAGENT_...": "..."}}
+    响应：{"id": 1, "ok": true, "data": ...} / {"id": 1, "ok": false, "error": "..."}
+    复用 main(["--db", dbp, cmd, *args])：用 redirect_stdout 捕获 _out 的 JSON 输出，
+    不改任何命令实现；单条请求失败不影响后续请求；stdin EOF 即退出。
+    MEMAGENT_* 环境变量以「本次请求」为准（每请求先清再写入）——会话级模型路由
+    （X-Dafeiyu-* 头）每次请求都跟着当前会话走，不会串。
+    """
+    import contextlib
+    import io
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            if not isinstance(req, dict):
+                raise ValueError("not an object")
+        except ValueError:
+            print(json.dumps({"id": None, "ok": False, "error": "bad request json"}),
+                  flush=True)
+            continue
+        rid = req.get("id")
+        cmd = str(req.get("cmd") or "")
+        raw_args = req.get("args")
+        args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+        env = req.get("env") if isinstance(req.get("env"), dict) else {}
+        for k in [k for k in list(os.environ) if k.startswith("MEMAGENT_")]:
+            os.environ.pop(k, None)
+        for k, v in env.items():
+            if isinstance(k, str) and isinstance(v, str):
+                os.environ[k] = v
+        buf = io.StringIO()
+        code = 1
+        try:
+            with contextlib.redirect_stdout(buf):
+                code = main(["--db", dbp, cmd, *args])
+        except SystemExit as e:  # 保险：main 正常情况下不 sys.exit
+            code = int(e.code or 0)
+        except Exception as e:  # noqa: BLE001 —— 单条请求失败不能拖垮 worker
+            code = 1
+            buf.write(json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
+        text = buf.getvalue().strip()
+        data = None
+        if text:
+            try:
+                data = json.loads(text)
+            except ValueError:
+                for ln in reversed(text.splitlines()):
+                    try:
+                        data = json.loads(ln)
+                        break
+                    except ValueError:
+                        continue
+        ok = code == 0 and data is not None
+        err = ""
+        if not ok:
+            err = str(data["error"]) if isinstance(data, dict) and data.get("error") \
+                else f"worker command failed (exit {code})"
+        print(json.dumps({"id": rid, "ok": ok, "data": data, "error": err},
+                         ensure_ascii=False), flush=True)
     return 0
 
 

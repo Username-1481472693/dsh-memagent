@@ -66,7 +66,164 @@ export async function pickPython(config) {
  *  opts.python：已验证的 Python 路径；缺省时按候选链逐个尝试（ENOENT 时降级到下一个）。 */
 export function runCli(config, args, { timeoutMs = 30000, env = {}, cwd = '', python = '' } = {}) {
   const candidates = python ? [python] : resolvePython(config)
+  const verb = args[0]
+  // 0.1.4：短命令且 worker 空闲时走常驻 worker（省掉每次 spawn + import + schema 检查的
+  // 100~300ms）；长任务（daily/pulse/embed/reembed/export/import）、一次性命令与并发请求
+  // 仍走 spawn，避免单线程 worker 排队阻塞。worker 不可用/崩溃自动回退 spawn。
+  const canUseWorker = config.workerEnabled !== false && !WORKER_SPAWN_ONLY.has(verb)
+    && candidates.length > 0 && (!workerState || workerState.pending.size === 0)
+  if (canUseWorker) return runViaWorker(candidates, config, args, timeoutMs, env, cwd)
   return runWithCandidates(candidates, config, args, timeoutMs, env, cwd)
+}
+
+/**
+ * 0.1.4：常驻 worker（JSON-lines over stdio，Python 侧 `memagent serve`）。
+ * 每个请求排队等待前一个（单线程、串行）；worker 意外退出时该请求自动回退 spawn 重试一次。
+ */
+const WORKER_SPAWN_ONLY = new Set([
+  'daily', 'pulse', 'export', 'import', 'init', 'backup', 'reembed', 'embed', 'serve',
+])
+let workerState = null // { proc, buffer, nextId, pending: Map<id,{resolve,timer}>, key, stderr }
+let workerSpawns = 0
+let workerRequests = 0
+
+/** 关闭常驻 worker（插件卸载/测试收尾时调用）。 */
+export function shutdownWorker() {
+  const w = workerState
+  workerState = null
+  if (!w) return
+  for (const [, p] of w.pending) {
+    clearTimeout(p.timer)
+    p.resolve({ ok: false, error: 'worker 已停止' })
+  }
+  w.pending.clear()
+  try { w.proc.kill() } catch { /* already gone */ }
+}
+
+/** 诊断：spawn 次数 / 走 worker 的请求数 / worker 是否存活（测试与日志用）。 */
+export function getWorkerStats() {
+  return {
+    spawns: workerSpawns,
+    requests: workerRequests,
+    alive: !!(workerState && workerState.proc && !workerState.proc.killed && workerState.proc.exitCode === null),
+  }
+}
+
+function killWorker(errorMessage) {
+  const w = workerState
+  workerState = null
+  if (!w) return
+  for (const [, p] of w.pending) {
+    clearTimeout(p.timer)
+    p.resolve({ ok: false, error: errorMessage, workerDied: false })
+  }
+  w.pending.clear()
+  try { w.proc.kill() } catch { /* already gone */ }
+}
+
+function ensureWorker(python, config, cwd, env) {
+  const dbKey = String(config.dbPath || '')
+  const key = `${python}|${cwd || ''}|${dbKey}`
+  if (workerState && workerState.key === key && workerState.proc
+      && !workerState.proc.killed && workerState.proc.exitCode === null) {
+    return workerState
+  }
+  if (workerState) killWorker('配置变化，重启 worker')
+  const fullArgs = ['-m', 'memagent']
+  if (dbKey) fullArgs.push('--db', dbKey)
+  fullArgs.push('serve')
+  const proc = spawn(python, fullArgs, {
+    cwd: cwd || undefined, windowsHide: true, env: { ...process.env, ...env },
+  })
+  const w = { proc, buffer: '', nextId: 1, pending: new Map(), key, stderr: '' }
+  workerSpawns += 1
+  workerState = w
+  const failAll = (message, died) => {
+    if (workerState === w) workerState = null
+    for (const [, p] of w.pending) {
+      clearTimeout(p.timer)
+      p.resolve({ ok: false, error: message, workerDied: died })
+    }
+    w.pending.clear()
+  }
+  proc.stdout.on('data', (d) => {
+    w.buffer += d
+    let idx
+    while ((idx = w.buffer.indexOf('\n')) >= 0) {
+      const line = w.buffer.slice(0, idx).trim()
+      w.buffer = w.buffer.slice(idx + 1)
+      if (!line) continue
+      let msg
+      try { msg = JSON.parse(line) } catch { continue }
+      const p = w.pending.get(msg.id)
+      if (!p) continue
+      w.pending.delete(msg.id)
+      clearTimeout(p.timer)
+      if (msg && msg.ok) {
+        p.resolve({ ok: true, code: 0, data: msg.data ?? null, raw: JSON.stringify(msg.data ?? null) })
+      } else {
+        p.resolve({ ok: false, code: 1, data: msg.data ?? null, error: String(msg.error || 'worker command failed') })
+      }
+    }
+  })
+  proc.stderr.on('data', (d) => { w.stderr = (w.stderr + String(d)).slice(-2000) })
+  proc.on('error', (e) => failAll(String((e && e.message) || e), true))
+  proc.on('exit', (code) => failAll(`worker 意外退出（code=${code}）${w.stderr ? `: ${w.stderr.slice(-200)}` : ''}`, true))
+  // 允许父进程在没有等待时正常退出（等待期间由请求超时定时器保活）
+  try { proc.unref?.() } catch { /* 忽略 */ }
+  try { proc.stdout?.unref?.() } catch { /* 忽略 */ }
+  try { proc.stderr?.unref?.() } catch { /* 忽略 */ }
+  try { proc.stdin?.unref?.() } catch { /* 忽略 */ }
+  return w
+}
+
+function runViaWorker(candidates, config, args, timeoutMs, env, cwd) {
+  const [python] = candidates
+  let w
+  try {
+    w = ensureWorker(python, config, cwd, env)
+  } catch {
+    return runWithCandidates(candidates, config, args, timeoutMs, env, cwd)
+  }
+  if (!w) return runWithCandidates(candidates, config, args, timeoutMs, env, cwd)
+  return new Promise((resolve) => {
+    const id = w.nextId++
+    workerRequests += 1
+    let settled = false
+    const fallback = () => {
+      if (settled) return
+      settled = true
+      runWithCandidates(candidates, config, args, timeoutMs, env, cwd).then(resolve)
+    }
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      w.pending.delete(id)
+      killWorker(`subprocess timeout after ${timeoutMs}ms`)
+      resolve({ ok: false, error: `subprocess timeout after ${timeoutMs}ms` })
+    }, timeoutMs)
+    w.pending.set(id, {
+      resolve: (res) => {
+        if (settled) return
+        clearTimeout(timer)
+        if (res && res.workerDied) { fallback(); return }
+        settled = true
+        resolve(res)
+      },
+      timer,
+    })
+    const line = JSON.stringify({
+      id, cmd: String(args[0] || ''), args: args.slice(1).map(String),
+      env: (env && typeof env === 'object') ? env : {},
+    }) + '\n'
+    try {
+      w.proc.stdin.write(line)
+    } catch {
+      w.pending.delete(id)
+      clearTimeout(timer)
+      fallback()
+    }
+  })
 }
 
 function runWithCandidates(candidates, config, args, timeoutMs, env, cwd) {

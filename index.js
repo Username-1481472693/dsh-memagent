@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import {
   runCli, resolveCwd, pickPython, extractUserText, extractAssistantText,
-  renderContext, llmEnv,
+  renderContext, llmEnv, shutdownWorker,
 } from './runner.js'
 import { startLlmBridge } from './bridge.js'
 import { archiveFolder } from './archive.js'
@@ -68,6 +68,8 @@ const DEFAULTS = {
   archiveSource: '',
   archiveDir: '',
   archiveKeep: 40,
+  // 0.1.4：常驻 worker（短命令免每次 spawn Python；出问题可设为 false 回退纯 spawn）
+  workerEnabled: true,
 }
 
 /** 配置归一化。导出仅为可测试性：单测需要直接验证默认值与向后兼容兜底。 */
@@ -79,7 +81,7 @@ export function normalizeConfig(raw) {
     if (typeof c[key] !== 'string') c[key] = DEFAULTS[key]
   }
   for (const key of ['turnEnabled', 'writeEnabled', 'proactiveEnabled', 'toolEnabled',
-    'bridgeEnabled']) {
+    'bridgeEnabled', 'workerEnabled']) {
     if (typeof c[key] !== 'boolean') c[key] = DEFAULTS[key]
   }
   const num = (v, fallback, min) => (Number.isFinite(Number(v)) && Number(v) >= min ? Number(v) : fallback)
@@ -1627,6 +1629,7 @@ export async function apply(ctx, rawConfig) {
     clearTimeout(firstDailyTick)
     clearInterval(dailyTimer)
     bridge?.close()
+    shutdownWorker()
   })
 
   // ---- fish 工具：受控读写她的记忆系统 ----
