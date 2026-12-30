@@ -43,12 +43,12 @@
       },
       "versions": [
         {
-          "version": "0.1.3",
-          "publishTimestamp": 1797897830,
+          "version": "0.1.4",
+          "publishTimestamp": 1798605077,
           "source": {
             "type": "git",
             "url": "https://github.com/Username-1481472693/dsh-memagent.git",
-            "commit": "eccc8c752dd4452330788187cb8f33d0237b6043"
+            "commit": "cab42541eb810247abbec1db998c5f829d7b8dd4"
           },
           "engines": {
             "dsh": ">=0.2.0"
