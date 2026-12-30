@@ -58,6 +58,7 @@ window.__ModuleLoader__.load({
       疑似对话模型: 'chat model?', 已填入: 'filled in', 没有发现本机服务: 'No local server found',
       没发现疑似: 'No embedding-like model found', 正在扫描: 'Scanning…', 正在安装: 'Installing…',
       本地模型已就绪: 'local model ready', 安装失败: 'install failed',
+      '常驻 worker': 'Persistent worker',
       '点底部「保存」生效': 'press Save at the bottom to apply', 扫描失败: 'scan failed',
       档位: 'backend', 已向量化: 'vectored', 维: 'dims', 上次重建: 'last rebuild',
       不产生向量: 'no vectors', 测试通过: 'test passed', 测试失败: 'test failed',
@@ -379,6 +380,11 @@ window.__ModuleLoader__.load({
       bm25_k1: ['词频饱和速度', 'BM25 词频饱和速度（偏专业，默认即可）'],
       bm25_b: ['长度归一', 'BM25 文档长度归一（偏专业，默认即可）'],
       rrf_w_sem: ['语义权重', '第 3 路召回信号（语义）在融合里的权重；0 = 不使用'],
+      recall_value_candidates: ['价值候选预筛条数', '价值通道只对预分（value_base）最高的 N 条候选算分，其余不参与；调大更全、调小更快'],
+      log_keep_days: ['触发日志保留天数', '钩子触发日志超过 N 天会被每日保洁清理（每钩子仍保底最近若干条）'],
+      log_keep_per_hook: ['每钩子保底日志条数', '每个钩子无论多旧，至少保留最近 N 条触发日志；0 = 只按天'],
+      affect_keep_rows: ['情绪历史保留行数', 'affect_state 情绪状态历史只保留最近 N 行（引擎只读最新一条）'],
+      turns_keep_days: ['原始对话保留天数', '已消费的原始对话超过 N 天删除；0 = 永不删除（未消费的永远不删）'],
       modulate_map: ['输出调制映射', '情绪→语气/输出参数的阈值映射（人格类，AI 不可调）'],
       seed: ['人格种子', 'values/interests/voice 人格底座（人格类，AI 不可调）'],
     }
@@ -391,11 +397,12 @@ window.__ModuleLoader__.load({
         'pulse_daily_cap', 'pulse_recent_turn_gate_minutes', 'pulse_dedup_days'],
       recall: ['inject_char_budget', 'intent_inject_count', 'intent_daily_cap',
         'cluster_radius', 'match_threshold', 'recall_limit_max', 'recall_turn_slots',
-        'rrf_k', 'rrf_w_lex', 'rrf_w_value', 'bm25_k1', 'bm25_b'],
+        'rrf_k', 'rrf_w_lex', 'rrf_w_value', 'bm25_k1', 'bm25_b', 'recall_value_candidates'],
       mechanics: ['temp_intent_days', 'sleep_decay_factor', 'cooldown_minutes',
         'drive_abandon_days', 'goal_dormant_days', 'goal_dormant_drive',
-        'belief_daily_cap', 'intent_keep_days'],
-      storage: ['backup_keep_days'],
+        'belief_daily_cap', 'intent_keep_days', 'log_keep_days', 'log_keep_per_hook',
+        'affect_keep_rows'],
+      storage: ['backup_keep_days', 'turns_keep_days'],
     }
     const RANGES = {
       temp_intent_days: [1, 365, 1], match_threshold: [0, 1, 0.05], cluster_radius: [0, 10, 1],
@@ -409,6 +416,9 @@ window.__ModuleLoader__.load({
       belief_daily_cap: [0, 5, 1], recall_limit_max: [1, 20, 1],
       rrf_k: [1, 1000, 1], rrf_w_lex: [0, 1, 0.1], rrf_w_value: [0, 1, 0.1],
       bm25_k1: [0, 5, 0.1], bm25_b: [0, 1, 0.05],
+      recall_value_candidates: [50, 2000, 50],
+      log_keep_days: [7, 3650, 1], log_keep_per_hook: [0, 5000, 10],
+      affect_keep_rows: [100, 100000, 100], turns_keep_days: [0, 3650, 1],
     }
     const TIME_KEYS = new Set(['pulse_quiet_start', 'pulse_quiet_end'])
 
@@ -1019,6 +1029,8 @@ window.__ModuleLoader__.load({
             h('input', { className: 'dm-input dm-mono', type: 'text', value: draft.config.pythonPath || '', onChange: (e) => setCfg('pythonPath', e.target.value) })),
           h(Item, { name: '工作目录', keyName: 'cwd', badges: [{ text: '默认 自动' }], hint: '基本不用动。' },
             h('input', { className: 'dm-input dm-mono', type: 'text', placeholder: '自动', value: draft.config.cwd || '', onChange: (e) => setCfg('cwd', e.target.value) })),
+          h(Item, { name: t('常驻 worker'), keyName: 'workerEnabled', badges: [{ text: `${t('默认')} ${t('开启')}`, kind: 'brand' }], hint: '短命令（每轮召回 / 回写等）走一个常驻 Python 进程，省掉每次启动开销；关掉 = 每次都新起进程（排查问题时用）。保存后插件重载生效。' },
+            h(Switch, { checked: draft.config.workerEnabled !== false, onChange: (v) => setCfg('workerEnabled', v) })),
           h(Item, { name: '单次超时', keyName: 'timeoutMs', badges: [{ text: '默认 30 秒' }], hint: '单次子进程超时，Python 启动特别慢的机器可调大。' },
             h('input', { className: 'dm-input', type: 'number', min: 5000, value: draft.config.timeoutMs, onChange: (e) => setCfg('timeoutMs', Number(e.target.value) || 30000) })),
         ),

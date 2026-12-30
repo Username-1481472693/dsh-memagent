@@ -2098,6 +2098,7 @@ export async function apply(ctx, rawConfig) {
         proactiveEnabled: config.proactiveEnabled,
         toolEnabled: config.toolEnabled,
         bridgeEnabled: config.bridgeEnabled,
+        workerEnabled: config.workerEnabled !== false,
         bridgeRunning: bridge !== undefined,
         pythonOk: !!rt.python,
         timeoutMs: config.timeoutMs,
@@ -2126,7 +2127,7 @@ export async function apply(ctx, rawConfig) {
   /** 插件配置白名单（通过 configEditor 写入 cordis 补丁层，保存后插件重载）。 */
   const CONFIG_EDITABLE = new Set([
     'turnEnabled', 'writeEnabled', 'proactiveEnabled', 'toolEnabled', 'bridgeEnabled',
-    'pulseEveryMs', 'timeoutMs', 'bridgeMaxTokens', 'sleepKeywords', 'archiveSource',
+    'workerEnabled', 'pulseEveryMs', 'timeoutMs', 'bridgeMaxTokens', 'sleepKeywords', 'archiveSource',
     'dbPath', 'pythonPath', 'cwd', 'llmBackend', 'llmBaseUrl', 'llmApiKey',
     'llmCheapModel', 'llmStrongModel',
   ])
