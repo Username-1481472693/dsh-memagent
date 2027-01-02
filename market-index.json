@@ -31,7 +31,7 @@
       },
       "icon": "./icon.svg",
       "repository": {
-        "url": "https://github.com/Username-1481472693/dsh-memagent"
+        "url": "https://github.com/nacre-love/dsh-memagent"
       },
       "metadata": {
         "category": "memory",
@@ -47,7 +47,7 @@
           "publishTimestamp": 1798605077,
           "source": {
             "type": "git",
-            "url": "https://github.com/Username-1481472693/dsh-memagent.git",
+            "url": "https://github.com/nacre-love/dsh-memagent.git",
             "commit": "cab42541eb810247abbec1db998c5f829d7b8dd4"
           },
           "engines": {

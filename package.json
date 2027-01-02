@@ -54,11 +54,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Username-1481472693/dsh-memagent.git"
+    "url": "git+https://github.com/nacre-love/dsh-memagent.git"
   },
-  "homepage": "https://github.com/Username-1481472693/dsh-memagent#readme",
+  "homepage": "https://github.com/nacre-love/dsh-memagent#readme",
   "bugs": {
-    "url": "https://github.com/Username-1481472693/dsh-memagent/issues"
+    "url": "https://github.com/nacre-love/dsh-memagent/issues"
   },
   "dsh": {
     "bundle": {

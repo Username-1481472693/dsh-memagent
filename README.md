@@ -38,7 +38,7 @@
 尚未发布到 npm，请直接从 GitHub 源码安装：
 
 ```sh
-dsh plugin --profile <你的profile> add github:Username-1481472693/dsh-memagent
+dsh plugin --profile <你的profile> add github:nacre-love/dsh-memagent
 ```
 
 桌面端的 profile 由应用自己的插件管理器管理，请在应用内 **插件** 页操作：使用社区市场 `dshmarket` 时搜索 `dsh-memagent` 即可找到，或按你所装版本的说明添加同一个 GitHub 源。装完重启 DSH。
